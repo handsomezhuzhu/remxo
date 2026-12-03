@@ -4,6 +4,18 @@
 
 ## 当前验证状态
 
+### 2026-12-03：终端工作台与原生 CI
+
+本轮工作副本已在本机 Windows 实际通过 `cargo fmt --check`、Clippy（all-targets/all-features，warnings 为错误）、全目标 Rust 测试（121 个库测试、1 个 binary 测试、1 个 Windows Broker 生命周期集成测试、5 个 property 测试）、`cargo build`、npm 13 项测试和 Python 测试入口语法检查。两个 GitHub workflow 通过官方 actionlint 校验；新增汇总检查的 success/failure/cancelled/skipped 情况已本地验证。完整 Rust 输出保存在忽略的 `target/windows-native-tests.log`。
+
+新增渲染回归覆盖主机跨字段搜索、详情、空状态恢复提示、列表末项可见性、选择边界、宽字符省略号、中英文/帮助/无颜色/极小尺寸、Broker 失联后的陈旧显示清除、元数据控制符与常见秘密格式、向导字段宽度、缩放后的掩码和光标，以及小窗口退出选项可见性。`REMXO_TUI_PREVIEW_DIR=target` 配合 `cargo test --lib tui::tests::host_details_show_endpoint_authentication_and_policy` 可导出仅含测试主机的宽窄文本预览。渲染单测不代表真实 ConPTY 或完整 Windows 认证矩阵通过。
+
+当前锁文件的 `cargo audit` 返回成功，未报告漏洞，保留三个警告：`chrono` unmaintained（RUSTSEC-2026-0543）、`daemonize` unmaintained（RUSTSEC-2025-0069）、`pin-project-lite` 0.2.17 yanked；未添加忽略规则。该结果不等于独立安全审计。
+
+本机 Ubuntu 26.04 WSL 的 uutils coreutils 0.8.0 暴露了旧 fake 并发脚本的目录锁失效：8 个直接 `/bin/sh` 子进程、完全不经过 Remxo 的相同 `mkdir/rmdir` 计数器也在 40 轮中失败 7 轮。并发 fixture 改用 Python 标准库 `fcntl.flock` 串行更新测试计数，保留 8 个唯一请求 ID、恰好 8 次执行和不得重试的断言；没有更改生产运行时或远程重试策略。初次 full driver 的 fake 失败记录仍保存在 `target/linux-validation-report.json`，不能当作全绿报告。
+
+修复 fixture 后，当前源代码在本机 Ubuntu 26.04 WSL 中完整通过 `python3 tests/run_all.py --require-real-ssh --report target/linux-final.json`：fmt、Clippy、136 个 Rust 测试、构建、npm 13 项、fake、5 个 PTY phase、两个真实 SSH/Vault 认证 suite、sudo 和 cleanup 均 PASSED，无跳过。另连续 20 轮八客户端并发通过，Rust 1.88.0 全目标 136 个测试通过。Linux 使用独立构建目录和临时生成的 sshd/凭据；没有使用 Instabox、生产主机或真实用户秘密。报告及完整日志在忽略的 `target/linux-final.json`、`target/linux-final.log` 和 `target/linux-concurrency.log`，不等于远端 GitHub runner 通过。
+
 ### 2026-11-10：主机密钥确认绑定（R02）
 
 当前 `dev` 工作副本在 Instabox `remxo-dev` 上运行了 `python3 tests/run_all.py --require-real-ssh --report target/final-r01-r02-tests.json`：fmt、Clippy、Rust 全目标测试、构建、npm、fake、5 个 PTY suite（原基础 case + CLI changed/stable/partial + Wizard changed）、两个真实 sshd suite、sudo 和 cleanup 全部 PASSED，真实 SSH 未跳过。这不是已推送 main 或 Windows CI 的通过。
@@ -213,15 +225,17 @@ PTY transcript 仅做内存泄漏检查，不打印密码或大段终端内容�
 - `npm test --prefix npm` 使用 Node 内置测试驱动，校验 os/arch/target triple、可选包缺失/版本错配拒绝、Unix `execve` 的 argv0、Windows argv/退出码与信号转发、发布 manifest 精确版本锁定、native 版本握手及离线 tarball 解包透传。
 - 该 suite 在当前 Windows x64 与隔离 Linux x64 上分别实跑 11/11；Windows 还实际打包并启动 native core。Linux 另做实际 platform/core tarball 打包检查。macOS 适配与产物目标暂停，未提供或验证 macOS optional 包。
 - 普通安装不用 `postinstall` 下载、用户侧 Cargo、N-API 或 PATH 回退。`REMXO_CORE_PATH` 仅用于开发或隔离 fake，不能把它描述成生产解析规则。
-- `.github/workflows/ci.yml` 的 `npm-launcher` 在 Windows 执行上述测试，其余 Linux 检查都放在 Instabox；`.github/workflows/npm-release.yml` 用同一版本 Rust release 构建与 native `--version` 握手打包，并在 tag 触发时执行 `npm stage publish`。stage-only token 不直接公开版本；真实 registry 批准、跨发布版本升级及 npm Trusted Publishing 尚未执行，必须保留为待验收或 `NOT_RUN`；macOS 适配与打包目前暂停。
+- `.github/workflows/ci.yml` 在 GitHub 原生 Windows/Linux runner 上执行上述测试；`.github/workflows/npm-release.yml` 用同一版本 Rust release 构建与 native `--version` 握手打包，并在 tag 触发时执行 `npm stage publish`。stage-only token 不直接公开版本；真实 registry 批准、跨发布版本升级及 npm Trusted Publishing 尚未执行，必须保留为待验收或 `NOT_RUN`；macOS 适配与打包目前暂停。
 
-## GitHub Actions and Instabox CI
+## 本地验证与 GitHub Actions
 
-- `.github/workflows/ci.yml`: Windows 上的 fmt、Clippy、Rust 全部测试和构建，以及 Windows `npm-launcher` 测试。为节省私有仓库的 GitHub 原生 runner 额度，Ubuntu Rust 检查、Rust 1.88 MSRV Docker 和 Linux npm 检查统一放到 Instabox；不把 Linux 结果外推成其他系统通过。macOS 适配和产物目标目前暂停。
-- `.github/workflows/instabox.yml`: 6 类隔离任务，直接 `runs-on: instabox-medium`，覆盖 Rust/release 检查、Rust 1.88 MSRV Docker 与 Linux npm 启动器、cargo-audit/Python 静态检查、fake/PTY/TUI、真实 sshd/sudo、20 轮并发稳定性。GitHub App 为每个 job 提供新 Ubuntu 24.04 runner 并在迭代结束时删除；不注入用户 Vault/Secrets。最多 3 个并发，避免一分钟启动限流。
-- 该 App 使用 GitHub 所需 Metadata/Actions/Administration 权限注册和回收 runner；App backend 不需要 `runs-on: instabox-medium` 作业配置 API Key。公开 fork PR 不启动这些任务，skipped/not_run 不代表通过。
-- `.github/workflows/npm-release.yml`: 版本 tag 或手动触发，最多 3 个并发。Linux core 与 launcher 在 `instabox-medium` 上完成精确版本构建、打包及精确 tarball 安装验收；Windows 在 GitHub 原生 runner 上构建。tag 触发时上传 tarball artifact 并调用 `npm stage publish`，不注入用户 Vault/Secrets，不直接公开 registry 版本。真实 stage 批准、registry 发布和 npm Trusted Publishing 未因此标为通过，macOS 产物目标目前暂停。
-- `scripts/test/instabox-run.sh` 用官方 `instabox run --push . --timeout 10m` 的方法做开发期单次测试，命令结束自动删机；它不是 GitHub Actions runner，也未用于 push 后的 CI。
+- 推送前优先完成本机 Windows 与可用本地 Linux/Python 3（例如 WSL）检查。环境缺失的 suite 必须报告 `NOT_RUN`；GitHub CI 作为独立验证，不能代替尚未执行的本地结果。历史 Instabox 运行记录仅保留为当时源状态的证据，当前默认开发和 CI 均不依赖 Instabox。
+- `.github/workflows/ci.yml`: PR、main 推送或手动触发；开发分支推送不另跑重复 CI。在 `ubuntu-latest`/`windows-latest` 原生 stable Rust 上运行 fmt、Clippy、全目标测试、构建、Python 语法与 npm 启动器/离线包测试。Linux lane 还运行 fake、PTY/TUI、严格 known_hosts 的临时真实 sshd/Vault 认证与 sudo、20 轮并发稳定性和清理；真实 suite 用 `--require-real-ssh`，缺 Docker 等依赖直接失败。acceptance JSON 报告作为 artifact 保存 14 天，不能把 Linux 结果外推成 Windows 认证通过。
+- Linux `msrv` lane 使用原生 Rust 1.88.0 全目标测试；`audit` 在 stable lanes 后运行 `cargo audit`。stable matrix 最多 2 并发，连同 MSRV 每个工作流最多 3 个活跃 job。旧运行在同 ref 的新提交到来时取消，不使用第三方 runner App、Instabox API Key 或用户 Vault/Secrets。
+- 汇总 job 的检查名固定为 `CI`，`if: always()` 检查 stable lanes、MSRV 和 audit 的结果，失败、取消、跳过均失败。main 的 active ruleset 已绑定 GitHub Actions 的此检查，并要求通过 PR、分支保持最新、审查讨论全部解决；禁止强推和删除，无管理员绕过入口。单维护者仓库不强制另一位审批人。修改矩阵不需要同步变更保护规则中的平台名称。
+- `.github/workflows/npm-release.yml`: 版本 tag 或手动触发，最多 3 个并发。Linux core、launcher、精确 tarball 安装验收在 `ubuntu-latest` 上运行；Windows core 在 `windows-latest` 构建。普通构建权限仅 `contents: read`，只有 tag publish job 另获 `id-token: write` 并使用 stage token。上传 tarball artifact 并调用 `npm stage publish` 不直接公开 registry 版本；真实 stage 批准、registry 发布和 npm Trusted Publishing 未因此标为通过，macOS 产物目标暂停。
+- `scripts/test/instabox-run.sh` 仅保留为显式选择的旧开发辅助：用官方 `instabox run --push . --timeout 10m` 单次测试，命令结束自动删机；它不是默认本地路径或 GitHub Actions runner。
+- 旧 `Instabox CI` workflow 已在 GitHub 手动禁用，避免迁移 PR 合并前旧 main 的每周 schedule 再次启动；源码中的该 workflow 同时删除。
 - `tests/property_invariants.rs`：任意 Unicode 多参数 token 往返、单 raw script 语义、输出 UTF8/控制符边界、明确秘密格式，以及 target 优先级。每组 property 128 例。
 - 历史 CI 或另一提交的绿灯不能替代当前认证改动的测试；报告必须对应实际源状态、二进制和 suite。
 
@@ -236,9 +250,9 @@ CI 的覆盖并未把本工具自称为跨发行版或跨平台全兼容；Windo
 - 新增私钥 fixture 源文件、密码 gadget 和 managed runtime 都只放临时目录；扫描/失败输出不得复制完整 PEM、密码、Secret RPC 或 ASKPASS stdout。
 - 若发生失败，用阶段名、错误类别、退出码及受限日志定位；先检查实际执行输出，再判断生产 bug 或 fixture bug。
 
-## Instabox 并行执行
+## 历史 Instabox 隔离执行（非当前默认路径）
 
-五台机器意义是隔离风险和并行获取真实结果，不是重复堆高测试计数。源代码同步至每台 `/data/workspace/remxo`，机器均 `--no-vault --secrets none`。下载、完整编译与长测试通过 `instabox ssh` 运行，不依赖 `exec` 的 60 秒上限。
+以下仅记录历史隔离验证布局，不要求新建或继续使用这些机器。五台机器用于隔离风险和并行获取真实结果。源代码同步至每台 `/data/workspace/remxo`，机器均 `--no-vault --secrets none`。当时下载、完整编译与长测试通过 `instabox ssh` 运行，不依赖 `exec` 的 60 秒上限。
 
 | 机器 | 角色 |
 | --- | --- |

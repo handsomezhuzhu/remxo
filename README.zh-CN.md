@@ -48,7 +48,7 @@ npm install -g remxo
 
 需要 Node.js 18 或更新版本。npm 主包只包含轻量启动器；精确同版本的 optional 平台包携带预编译 Rust 可执行文件。当前打包目标仅包括 Windows x64、Linux x64（glibc），macOS 适配和产物目标在拥有真实 Apple 设备进行验证之前暂停，当前 optional 包有意只覆盖 Windows/Linux。启动器根据 `process.platform`/`process.arch` 选择平台包，校验版本和内嵌二进制，在支持的 Unix 上通过 `execve` 替换 Node，在 Windows 上直接以 argv、`stdio: inherit` 启动子进程。它不使用本地 shell、Node TUI、postinstall 下载、用户侧 Cargo 编译、运行时自动更新，也不会静默回退到 PATH 上任意版本的 Remxo。缺少或错配平台包会明确失败。Alpine/musl 及其他未列出的平台需要独立原生构建与验证，glibc 包不保证能在这些平台运行。
 
-发布产物由 `.github/workflows/npm-release.yml` 在版本 tag 或手动触发时构建并 stage。类似 `v0.1.0` 的 tag 会以 `latest` dist-tag stage 三个包；预发布 tag（如 `v0.1.0-rc3`）则使用 `rc`。需要维护者用 2FA 批准每个 stage 后才会真正公开。包版本与原生 `remxo --version` 必须精确一致。Linux 构建、启动器检查及精确 Linux tarball 安装验收在 `instabox-medium` 上执行，只有不可替代的 Windows 任务消耗 GitHub 原生 runner 额度。本地构建产物暂存方式：
+发布产物由 `.github/workflows/npm-release.yml` 在版本 tag 或手动触发时构建并 stage。类似 `v0.1.0` 的 tag 会以 `latest` dist-tag stage 三个包；预发布 tag（如 `v0.1.0-rc3`）则使用 `rc`。需要维护者用 2FA 批准每个 stage 后才会真正公开。包版本与原生 `remxo --version` 必须精确一致。Linux 构建、启动器检查及精确 Linux tarball 安装验收在 GitHub 原生 `ubuntu-latest` 上执行，Windows 构建使用 `windows-latest`。GitHub CI 不使用 Instabox。本地构建产物暂存方式：
 
 ```console
 cargo build --release
@@ -68,6 +68,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets -- --test-threads=1
 cargo build
 npm test --prefix npm
+```
 
 Linux 下可运行自包含 fake、PTY 与可选 Docker/真实 sshd 测试，无需提供任何真实服务器或凭据：
 
@@ -75,7 +76,7 @@ Linux 下可运行自包含 fake、PTY 与可选 Docker/真实 sshd 测试，无
 python3 tests/run_all.py
 ```
 
-测试分层、清理规则、环境要求和当前验证边界见 [TESTING.md](TESTING.md)。2026-11-08 本次工作副本已通过 Windows 原生 Clippy、全目标 Rust 测试和构建，并在隔离 Instabox 上完整通过 Linux `python3 tests/run_all.py`（fake、6 个 PTY 用例（含中文数字初始化/中文解锁、掩码、光标主机编辑和保存后 `doctor`）、真实 SSH/SFTP/隧道/任务、Vault 密码/加密私钥执行与 SCP、sudo 和清理）。这些结果不证明 Windows 的所有认证场景、所有 Vault task/tunnel/交互路径、崩溃清理或通用服务端兼容性。
+测试分层、清理规则、环境要求和当前验证边界见 [TESTING.md](TESTING.md)。2026-12-03 工作副本已通过本机 Windows 原生检查/构建和 128 个 Rust 测试，以及本机 Ubuntu WSL 检查/构建、stable 与 MSRV 1.88 各 136 个 Rust 测试、fake/PTY、临时真实 SSH/Vault 认证/sudo，以及连续 20 轮八客户端并发测试。两个平台的 npm 测试均通过。这些结果不证明 Windows 的所有认证场景、所有 Vault task/tunnel/交互路径、崩溃清理、凭据轮换失败或通用服务端兼容性。
 
 `REMXO_SSH`、`REMXO_SCP` 可指向隔离的测试 fake。真实主机操作时，不要把它们指向不可信程序。
 
@@ -157,6 +158,14 @@ Vault 密码/私钥认证会把当前 Remxo 可执行文件设为 ASKPASS，由 
 
 秘密明文必然存在于相关进程内存中，并在认证边界存在于同用户 RPC 数据、ASKPASS stdout 和临时私钥文件中。这些路径不会把秘密值放入 argv、helper 环境变量、主机预览或元数据审计。L1 不能防止恶意同 OS 用户进程接触这些明文。
 
+## 终端工作台
+
+在交互终端运行 `remxo` 即可打开中英双语工作台。主机页显示连接目标和认证方式，宽终端另有选中主机的详情侧栏。`/` 搜索不区分大小写，可匹配别名、编号、主机名/OpenSSH 别名、用户名、环境和标签。Enter 应用筛选；Esc 优先清除筛选，再退出工作台。
+
+使用 `1`–`7` 或 Tab/Shift+Tab 切换页面，方向键或 `j`/`k` 选择，Home/End 跳到首项/末项，PageUp/PageDown 翻页。任务、隧道、审批和审计列表会保持选中项可见。`?` 打开快捷键帮助，`r` 刷新本地 Broker 状态；主机页的 `a`、`e`、`t`、Enter 分别用于添加、编辑、显式测试连接和打开 SSH。`u`/`l` 解锁/锁定 Vault；`q` 或 Ctrl+C 退出。审批和备份操作仍通过 CLI 执行。Broker 状态刷新失败会显示不可用，不再沿用旧的已解锁状态；界面不是远程健康监控。
+
+布局随终端宽度调整，提供中文空状态和当前页面的快捷键提示，完整支持 `--no-color`/`NO_COLOR`。主机向导显示当前步骤、字段进度和焦点字段说明；长标签按 Unicode 显示宽度截断，预览不显示秘密内容。
+
 ## 交互式主机向导
 
 缺少连接信息时，CLI 会进入全屏主机添加向导，而不是只报告一个字段错误。此前必须已运行 `remxo init`。
@@ -182,7 +191,7 @@ Home / End     移动到文本字段开头/结尾
 Backspace      删除光标前一个字符
 Delete         删除光标处字符
 Ctrl+U/W/L     删至开头 / 删除前一个词 / 清空字段
-Enter          执行当前焦点操作：获取主机密钥、信任主机密钥、测试、保存、保存并测试、保存并退出或退出。长时间操作会显示旋转指示、耗时和重试次数。主 TUI 可按 q、Esc 或 Ctrl+C 退出；顶部页面切换有短时高亮。
+Enter          执行当前焦点操作：获取主机密钥、信任主机密钥、测试、保存、保存并测试、保存并退出或退出。长时间操作会显示旋转指示、耗时和重试次数。主 TUI 按 ? 显示帮助，q/Ctrl+C 退出；Esc 优先清除主机筛选或关闭帮助，否则退出。
 Tab / BackTab  移动字段焦点
 Esc            询问是否保存：S 保存并退出，Enter 不保存退出，Esc 取消
 ```

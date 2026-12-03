@@ -39,12 +39,13 @@
 - 配置/Vault/备份 schema 保持严格校验；新字段必须考虑迁移、备份范围、秘密与权限。新密码在写入任何配置或 Vault 前验证；初始化允许仅恢复“有效配置存在但 Vault 缺失”的半初始化状态，不能覆盖已有配置或 Vault。
 - `settings.language` 仅 `en|zh-CN`，旧配置默认 `en`。支持 `init --lang en|zh-CN`；TTY 无参数可用编号 `1`/`2` 或语言名称选择，空输入默认英文，JSON/非 TTY 不强制语言提示但隐藏主密码仍需要 TTY。恢复已有有效配置必须保留其语言；`unlock` 的掩码提示与成功消息、主 TUI/向导维护中英标签，不借此宣称所有 CLI 已翻译。
 - 主机注册必须同时服务 CLI 和 TUI 表单并保持共享验证与原子保存。交互式向导不在非 TTY / `--json` 下启动；密码/口令不进入表单预览，私钥路径是可见非秘密字段且不保存到 Host；`--no-color` 与环境变量 `NO_COLOR` 默认关闭套色。共享 `text_input` 维护真实光标、Unicode 宽度和有界粘贴；秘密提示保持终端 ECHO 关闭，仅本地显示 `*` 掩码，秘密值、ASKPASS stdout、Secret RPC 不得进入终端记录、审计或测试输出。
+- 主 TUI 的搜索/详情只展示主机元数据；列表选择与滚动必须有界、缩放后焦点及密码掩码保持正确，中英空状态与快捷键帮助保持一致。Broker 状态读取失败时不得沿用旧的已解锁显示；不能把本地状态当作远程健康检查，不通过展示审批自动批准请求。
 - wizard Test/Save 都先导入 Vault SSH 凭据；Test 失败或 Esc 不保存 Host，但已导入秘密仍以密文留 Vault，不得宣称全事务或自动回滚。直接 Save 在凭据成功后写 Host，不要求预先成功 Test；sudo 在 Host 保存后另配，失败不回滚 Host。已有 Host 编辑固定 alias、执行 expected-Host 检查；非秘密编辑保留原凭据，显式轮换用新版 credential stem，保存并测试先保存再用登记 Host 测试，已登记 alias 不得改为 pending 测试。旧凭据保留，不宣称跨配置/Vault 回滚或自动安全擦除。
 - 安全文档描述了 Broker、Vault、认证 Secret 交接、传输、任务、备份和 TUI；改变这些行为时同步更新 README（英文及完整等价 `README.zh-CN.md`）、SECURITY、THREAT_MODEL、ARCHITECTURE、TESTING 及本文件的适用部分。
 - 默认测试使用 fake ssh/scp 和临时数据目录；禁止真实凭据、用户 `~/.ssh`、生产服务器或虚构验证结果。私钥/密码 fixture 只能显式 test-only，失败日志不得输出 Secret/PEM。
-- `.github/workflows/` 定义原生和 `runs-on: instabox-medium` 的 GitHub CI；Linux 检查、MSRV、npm 检查及 Linux 打包/安装验收尽量统一放 Instabox，避免消耗私有仓库 GitHub 原生 runner 额度。改变需要的权限、资源或运行方式时同步 TESTING.md。最多 3 个并发。`scripts/test/instabox-run.sh` 只用于官方 `instabox run` 开发期测试，不是 Actions backend，不用于 push 后 CI。
+- `.github/workflows/` 仅使用 GitHub 原生 runner：Linux 为 `ubuntu-latest`，Windows 为 `windows-latest`，不使用 Instabox。推送前先完成适用的本地验证，GitHub CI 保留 Linux/Windows Rust 与 npm 检查、Linux MSRV、隔离集成测试和依赖审计；保护 main 使用汇总检查 `CI`，任一依赖失败、取消或跳过都不得通过。改变权限、资源或运行方式时同步 TESTING.md。每个工作流最多 3 个并发 job。`scripts/test/instabox-run.sh` 仅作为显式选择的旧开发辅助，不是默认测试路径或 Actions backend。
 - npm 分发保持薄 Node 启动器，UI/Broker/Vault 全部归 Rust；按 os/arch 锁定精确同版本 optional 平台包，缺包/版本不匹配 fail closed，不回退 PATH。普通 CLI 用 argv/继承终端启动，Unix `execve` 必须带 argv0；不使用 shell、持久 Node TUI、postinstall 下载或用户侧编译。发布 artifact 必须核实 `remxo --version`，未做实际 tarball/平台验收不得宣称安装可用。
-- Windows 保持 GitHub 原生 runner；macOS 适配与产物目标在真实 Apple 设备可验证前暂停，不发布未验收的 macOS optional 包。Daytona 不纳入默认 CI；默认 Linux 全部使用 Instabox，避免消耗 GitHub 私有 runner 额度。
+- Windows 保持 GitHub 原生 runner；macOS 适配与产物目标在真实 Apple 设备可验证前暂停，不发布未验收的 macOS optional 包。Daytona 和 Instabox 均不纳入默认 CI。
 
 开发检查：
 
@@ -59,4 +60,4 @@ python3 tests/run_all.py
 
 在 Linux/Python 3 环境，此入口会运行构建检查、fake/故障注入、PTY/TUI 测试，并在 Docker 可用时生成临时 sshd 做严格 known_hosts 的真实 OpenSSH 集成测试。`--only checks|fake|pty|real|sudo`、`--require-real-ssh`、`--no-real-ssh` 控制范围；不可用测试必须标为 NOT_RUN，不能写成通过。分层、回收、真实服务器隔离以及 Vault 密码/私钥/ASKPASS/语言的实际覆盖和未覆盖范围详见 [TESTING.md](TESTING.md)。
 
-尽可能在专用 Instabox `remxo-dev` 的 `/data/workspace/remxo` 重装后执行 Linux 验证，并向其同步源代码，不上传真实秘密、真实 Vault 或 SSH 目录。构建和完整测试通过 Instabox SSH 运行，避免 `exec` 的超时限制。未经用户批准不要删除开发机，不公开端口。
+开发验证优先在本机 Windows 与可用的本地 Linux/Python 3 环境（例如 WSL）中运行，再推送。缺少 Linux、Docker 或终端能力时明确标为 NOT_RUN，不以其它环境结果代替。若显式选择已有隔离开发机，不上传真实秘密、真实 Vault 或 SSH 目录；未经用户批准不要删除开发机，不公开端口。

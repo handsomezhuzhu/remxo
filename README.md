@@ -47,7 +47,7 @@ npm install -g remxo
 Release candidates are published to the `rc` dist-tag instead: `npm install -g remxo@rc`.
 This requires Node.js 18 or newer. The npm package contains only a small launcher; exact-version optional packages carry precompiled native Rust executables for Windows x64 and Linux x64 (glibc). The launcher selects the package for `process.platform` and `process.arch`, validates its version and vendored binary, then uses `execve` on supported Unix systems or a direct argv/`stdio: inherit` child process on Windows. It does not use a local shell, Node TUI, postinstall download, user-side Cargo build, runtime automatic update, or fallback to an arbitrary `remxo` on PATH. A missing or mismatched platform package fails explicitly. Alpine/musl and other unlisted platforms need a separate native build and verification; the glibc package is not guaranteed to run there. macOS adaptation and package targets are paused until a real Apple device is available for verification, so the current npm optional packages intentionally cover only Windows/Linux.
 
-Release artifacts are built and staged by `.github/workflows/npm-release.yml` on a version tag or manual dispatch. A tag such as `v0.1.0` stages all three packages with the `latest` dist-tag; a prerelease tag such as `v0.1.0-rc3` stages them with `rc` instead. A maintainer must approve each staged version with 2FA before it becomes public. The corresponding package version and native `remxo --version` must match exactly. Linux builds, launcher checks and the exact Linux tarball installation smoke test run on `instabox-medium`; only the irreplaceable Windows jobs consume hosted GitHub runners. See the packaging scripts for local artifact staging:
+Release artifacts are built and staged by `.github/workflows/npm-release.yml` on a version tag or manual dispatch. A tag such as `v0.1.0` stages all three packages with the `latest` dist-tag; a prerelease tag such as `v0.1.0-rc3` stages them with `rc` instead. A maintainer must approve each staged version with 2FA before it becomes public. The corresponding package version and native `remxo --version` must match exactly. Linux builds, launcher checks and the exact Linux tarball installation smoke test run on GitHub-hosted `ubuntu-latest`; Windows builds use `windows-latest`. Instabox is not used by GitHub CI. See the packaging scripts for local artifact staging:
 
 ```console
 cargo build --release
@@ -67,6 +67,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets -- --test-threads=1
 cargo build
 npm test --prefix npm
+```
 
 On Linux, run the self-contained fake, PTY, and optional Docker/real-sshd suites without supplying any real server or credential:
 
@@ -74,7 +75,7 @@ On Linux, run the self-contained fake, PTY, and optional Docker/real-sshd suites
 python3 tests/run_all.py
 ```
 
-See [TESTING.md](TESTING.md) for test layers, cleanup rules, environment requirements, and current verification limits. On 2026-11-08 this working tree passed Windows native Clippy, all-target Rust tests, and build, plus the complete Linux `python3 tests/run_all.py` suite on an isolated Instabox machine (fake, six PTY cases including numeric Chinese init/localized unlock, masked input, cursor-based host editing and saved-Host `doctor`, real SSH/SFTP/tunnel/task checks, Vault-password/encrypted-key exec and SCP, sudo, and cleanup). These do not establish every Windows authentication scenario, every Vault task/tunnel/interactive path, crash cleanup, credential-rotation failures, or universal server compatibility. Windows ACL and an independent Broker-reuse lifecycle case were also exercised.
+See [TESTING.md](TESTING.md) for test layers, cleanup rules, environment requirements, and current verification limits. The 2026-12-03 working copy passed local Windows native checks/build and 128 Rust tests, plus local Ubuntu WSL checks/build, 136 Rust tests on stable and MSRV 1.88, fake/PTY, generated real SSH/Vault authentication/sudo, and 20 consecutive eight-client concurrency runs. npm tests passed on both platforms. These results do not establish every Windows authentication scenario, every Vault task/tunnel/interactive path, crash cleanup, credential-rotation failure, or universal server compatibility.
 
 `REMXO_SSH` and `REMXO_SCP` may point to isolated test fakes. Never point them at an untrusted program for a real host.
 
@@ -156,6 +157,14 @@ For ordinary execution, the Broker re-resolves the registered Host to choose the
 
 Secret plaintext is necessarily present in relevant process memory and, at the authentication boundary, in same-user RPC data, ASKPASS stdout, and the temporary private-key file. These paths do not put secret values in argv, helper environment variables, host previews, or metadata audit. L1 does not protect them from a malicious process running as the same OS user.
 
+## Terminal workspace
+
+Run `remxo` in an interactive terminal to open the bilingual workspace. The Hosts page shows destinations and authentication modes, with a selected-host detail panel on wide terminals. `/` filters case-insensitively across alias, number, hostname/OpenSSH alias, username, environment, and tags. Enter applies the filter; Esc clears it before leaving the workspace.
+
+Use `1`–`7` or Tab/Shift+Tab to switch pages, arrows or `j`/`k` to select, Home/End for the first/last item, and PageUp/PageDown to scroll. Tasks, tunnels, approvals, and audit entries keep the selection visible. `?` opens keyboard help and `r` refreshes local Broker state. `a`, `e`, `t`, and Enter on Hosts add, edit, explicitly test, and open SSH. `u`/`l` unlock/lock Vault; `q` or Ctrl+C exits. Approvals and backup operations use the CLI. A failed Broker status refresh displays unavailable rather than a stale unlocked state; the UI is not a remote health monitor.
+
+The layout adapts to terminal width, includes localized empty states and contextual shortcuts, and supports `--no-color`/`NO_COLOR` throughout. Host setup shows the current section, field counter, and help for the focused field; long labels respect Unicode display width, and previews keep secrets hidden.
+
 ## Interactive host wizard
 
 When connection information is missing, the CLI opens a full-screen host-add wizard instead of reporting only one missing-field error. `remxo init` must have been run first.
@@ -181,7 +190,7 @@ Paste          Insert at the cursor (bracketed paste)
 Backspace      Delete before the cursor
 Delete         Delete at the cursor
 Ctrl+U/W/L     Delete to start / previous word / clear the field
-Enter          Run the focused action: Fetch host key, Trust host key, Test, Save, Save & test, Save & exit, or Exit. Long operations show spinner, elapsed time, and retry attempts. Press q, Esc, or Ctrl+C to leave the main TUI. Top page tabs flash when switched.
+Enter          Run the focused action: Fetch host key, Trust host key, Test, Save, Save & test, Save & exit, or Exit. Long operations show spinner, elapsed time, and retry attempts. In the main TUI, ? shows help and q/Ctrl+C exits; Esc first clears an active host filter or closes help, otherwise exits.
 Tab / BackTab  Move field focus
 Esc            Ask whether to save: S saves and exits, Enter exits without saving, Esc cancels
 ```

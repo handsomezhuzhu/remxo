@@ -1,7 +1,7 @@
 use crate::approval::Approval;
 use crate::audit::{AuditEvent, AuditLog};
 use crate::broker::{BrokerClient, RpcPayload, RpcRequest};
-use crate::config::{AppPaths, Config, TransportKind};
+use crate::config::{AppPaths, AuthMode, Config, Host, TransportKind};
 use crate::error::{AppError, Result};
 use crate::task::TaskSummary;
 use crate::transport::openssh::OpensshTransport;
@@ -15,10 +15,12 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+};
 use std::io::{Stdout, stdout};
 use std::time::Duration;
 
@@ -42,8 +44,8 @@ fn pages(language: crate::config::UiLanguage) -> &'static [&'static str; 7] {
 
 struct App {
     page: usize,
-    page_flash_started: Option<std::time::Instant>,
     selected: usize,
+    help: bool,
     search: crate::text_input::TextInput,
     searching: bool,
     message: String,
@@ -52,6 +54,7 @@ struct App {
     tunnels: Vec<TunnelSummary>,
     audit: Vec<AuditEvent>,
     vault_locked: bool,
+    broker_available: bool,
     no_color: bool,
     language: crate::config::UiLanguage,
 }
@@ -60,8 +63,8 @@ impl Default for App {
     fn default() -> Self {
         Self {
             page: 0,
-            page_flash_started: None,
             selected: 0,
+            help: false,
             search: crate::text_input::TextInput::new(256),
             searching: false,
             message: "L1 development build — remote output is untrusted".into(),
@@ -70,6 +73,7 @@ impl Default for App {
             tunnels: Vec::new(),
             audit: Vec::new(),
             vault_locked: true,
+            broker_available: false,
             no_color: false,
             language: crate::config::UiLanguage::En,
         }
@@ -85,16 +89,32 @@ enum SettingsAction {
 fn switch_page(app: &mut App, page: usize) {
     app.page = page.min(PAGES_EN.len() - 1);
     app.selected = 0;
-    app.page_flash_started = Some(std::time::Instant::now());
 }
 
-fn page_flash_frame(app: &App) -> Option<usize> {
-    let started = app.page_flash_started?;
-    let elapsed = started.elapsed();
-    if elapsed >= Duration::from_millis(900) {
-        return None;
+fn item_count(app: &App, config: Option<&Config>) -> usize {
+    match app.page {
+        0 => config.map_or(0, |config| filtered_hosts(config, app.search.value()).len()),
+        1 => app.tunnels.len(),
+        2 => app.tasks.len(),
+        3 => app.approvals.len(),
+        4 => app.audit.len(),
+        5 => 3,
+        6 => 6,
+        _ => 0,
     }
-    Some((elapsed.as_millis() / 150) as usize % 3)
+}
+
+fn navigate(app: &mut App, code: KeyCode, count: usize, step: usize) {
+    app.selected = match code {
+        KeyCode::Home => 0,
+        KeyCode::End => count.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => app.selected.saturating_add(1),
+        KeyCode::Up | KeyCode::Char('k') => app.selected.saturating_sub(1),
+        KeyCode::PageDown => app.selected.saturating_add(step),
+        KeyCode::PageUp => app.selected.saturating_sub(step),
+        _ => app.selected,
+    }
+    .min(count.saturating_sub(1));
 }
 
 fn change_settings(paths: &AppPaths, app: &mut App, action: SettingsAction) -> Result<String> {
@@ -174,12 +194,6 @@ async fn run_loop(
     let _ = client.ensure_running().await;
     let mut last_refresh = std::time::Instant::now() - Duration::from_secs(3);
     loop {
-        if app
-            .page_flash_started
-            .is_some_and(|started| started.elapsed() >= Duration::from_millis(900))
-        {
-            app.page_flash_started = None;
-        }
         if last_refresh.elapsed() >= Duration::from_secs(2) {
             refresh(&client, &mut app).await;
             if let Ok(log) = AuditLog::new(&paths.audit()) {
@@ -188,6 +202,9 @@ async fn run_loop(
             last_refresh = std::time::Instant::now();
         }
         let config = Config::load(&paths.config);
+        app.selected = app
+            .selected
+            .min(item_count(&app, config.as_ref().ok()).saturating_sub(1));
         terminal
             .draw(|frame| draw(frame, &app, config.as_ref().ok()))
             .map_err(|e| AppError::io("draw TUI", e))?;
@@ -210,11 +227,24 @@ async fn run_loop(
         if key.kind != KeyEventKind::Press {
             continue;
         }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(());
+        }
+        if app.help {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter
+            ) {
+                app.help = false;
+            }
+            continue;
+        }
         if app.searching {
             match key.code {
                 KeyCode::Esc => {
                     app.searching = false;
                     app.search.clear();
+                    app.selected = 0;
                 }
                 KeyCode::Enter => app.searching = false,
                 KeyCode::Backspace => {
@@ -243,8 +273,13 @@ async fn run_loop(
         }
         match key.code {
             KeyCode::Char('q') => return Ok(()),
+            KeyCode::Esc if app.page == 0 && !app.search.value().is_empty() => {
+                app.search.clear();
+                app.selected = 0;
+            }
             KeyCode::Esc => return Ok(()),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+            KeyCode::Char('?') => app.help = true,
+            KeyCode::Char('r') => last_refresh = std::time::Instant::now() - Duration::from_secs(3),
             KeyCode::Tab | KeyCode::Right => {
                 let next = (app.page + 1) % PAGES_EN.len();
                 switch_page(&mut app, next);
@@ -253,20 +288,19 @@ async fn run_loop(
                 let next = (app.page + PAGES_EN.len() - 1) % PAGES_EN.len();
                 switch_page(&mut app, next);
             }
-            KeyCode::Down if app.page == 0 => {
-                let maximum = config
-                    .as_ref()
-                    .ok()
-                    .map(|config| {
-                        filtered_hosts(config, app.search.value())
-                            .len()
-                            .saturating_sub(1)
-                    })
-                    .unwrap_or(0);
-                app.selected = app.selected.saturating_add(1).min(maximum);
+            code @ (KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Char('j' | 'k')) => {
+                let count = item_count(&app, config.as_ref().ok());
+                let height = terminal
+                    .size()
+                    .map_or(10, |size| size.height.saturating_sub(12).max(1));
+                navigate(&mut app, code, count, height as usize);
             }
-            KeyCode::Down => app.selected = app.selected.saturating_add(1),
-            KeyCode::Up => app.selected = app.selected.saturating_sub(1),
             KeyCode::Char('a') if app.page == 0 => {
                 suspend(&mut terminal)?;
                 let result = crate::tui_wizard::run(&paths, None, None, app.no_color).await;
@@ -364,7 +398,10 @@ async fn run_loop(
             }
             KeyCode::Char('/') => app.searching = app.page == 0,
             KeyCode::Char('l') => match client.call(RpcRequest::Lock).await {
-                Ok(_) => app.message = app.language.text("Vault locked", "Vault 已锁定").into(),
+                Ok(_) => {
+                    app.vault_locked = true;
+                    app.message = app.language.text("Vault locked", "Vault 已锁定").into();
+                }
                 Err(error) => app.message = error.message,
             },
             KeyCode::Char('u') => {
@@ -385,19 +422,48 @@ async fn run_loop(
 
 async fn refresh(client: &BrokerClient, app: &mut App) {
     match client.call(RpcRequest::Status).await {
-        Ok(RpcPayload::Status(status)) => app.vault_locked = status.vault_locked,
-        Ok(_) => app.message = "Unexpected Broker status response".into(),
-        Err(error) => app.message = format!("Broker unavailable: {}", error.message),
+        Ok(RpcPayload::Status(status)) => {
+            app.vault_locked = status.vault_locked;
+            app.broker_available = true;
+        }
+        Ok(_) => {
+            broker_unavailable(app);
+            app.message = app
+                .language
+                .text("Unexpected Broker status response", "Broker 状态响应无效")
+                .into();
+            return;
+        }
+        Err(error) => {
+            broker_unavailable(app);
+            app.message = format!(
+                "{}: {}",
+                app.language.text("Broker unavailable", "Broker 不可用"),
+                error.message
+            );
+            return;
+        }
     }
-    if let Ok(RpcPayload::Tasks(tasks)) = client.call(RpcRequest::TaskList).await {
-        app.tasks = tasks;
-    }
-    if let Ok(RpcPayload::Approvals(approvals)) = client.call(RpcRequest::ApprovalList).await {
-        app.approvals = approvals;
-    }
-    if let Ok(RpcPayload::Tunnels(tunnels)) = client.call(RpcRequest::TunnelList).await {
-        app.tunnels = tunnels;
-    }
+    app.tasks = match client.call(RpcRequest::TaskList).await {
+        Ok(RpcPayload::Tasks(tasks)) => tasks,
+        _ => Vec::new(),
+    };
+    app.approvals = match client.call(RpcRequest::ApprovalList).await {
+        Ok(RpcPayload::Approvals(approvals)) => approvals,
+        _ => Vec::new(),
+    };
+    app.tunnels = match client.call(RpcRequest::TunnelList).await {
+        Ok(RpcPayload::Tunnels(tunnels)) => tunnels,
+        _ => Vec::new(),
+    };
+}
+
+fn broker_unavailable(app: &mut App) {
+    app.broker_available = false;
+    app.vault_locked = true;
+    app.tasks.clear();
+    app.approvals.clear();
+    app.tunnels.clear();
 }
 
 async fn unlock_prompt(
@@ -415,7 +481,12 @@ async fn unlock_prompt(
             })
             .await
         {
-            Ok(_) => app.message = app.language.text("Vault unlocked", "Vault 已解锁").into(),
+            Ok(_) => {
+                refresh(client, app).await;
+                if app.broker_available {
+                    app.message = app.language.text("Vault unlocked", "Vault 已解锁").into();
+                }
+            }
             Err(error) => app.message = error.message,
         },
         Err(error) => app.message = format!("Password input failed: {error}"),
@@ -471,359 +542,886 @@ pub(crate) fn resume(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Resul
 }
 
 fn filtered_hosts<'a>(config: &'a Config, search: &str) -> Vec<&'a str> {
+    let query = search.trim().to_lowercase();
     config
         .hosts
-        .keys()
-        .filter(|alias| search.is_empty() || alias.contains(search))
-        .map(String::as_str)
+        .iter()
+        .filter(|(alias, host)| {
+            query.is_empty()
+                || [
+                    alias.as_str(),
+                    host.hostname.as_deref().unwrap_or_default(),
+                    host.ssh_alias.as_deref().unwrap_or_default(),
+                    host.username.as_deref().unwrap_or_default(),
+                    host.environment.as_str(),
+                ]
+                .iter()
+                .any(|value| value.to_lowercase().contains(&query))
+                || host
+                    .number
+                    .is_some_and(|number| number.to_string().contains(&query))
+                || host
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&query))
+        })
+        .map(|(alias, _)| alias.as_str())
         .collect()
 }
 
-fn draw(frame: &mut ratatui::Frame, app: &App, config: Option<&Config>) {
-    let columns = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(5),
-        Constraint::Length(3),
-    ])
-    .split(frame.area());
-    let page_names = pages(app.language);
-    let flash_frame = page_flash_frame(app);
-    let mut tab_spans = Vec::new();
-    for (index, name) in page_names.iter().enumerate() {
-        let active = index == app.page;
-        let style = if active {
-            match flash_frame {
-                Some(_frame) if app.no_color || std::env::var_os("NO_COLOR").is_some() => {
-                    Style::default().add_modifier(Modifier::BOLD)
-                }
-                Some(_) => Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-                None => Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            }
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let marker = if active {
-            match flash_frame {
-                Some(0) => "▶ ",
-                Some(1) => "► ",
-                Some(2) => "▸ ",
-                _ => "● ",
-            }
-        } else {
-            ""
-        };
-        tab_spans.push(Span::styled(format!("{marker}{name}"), style));
-        if index + 1 < page_names.len() {
-            tab_spans.push(Span::raw("  ·  "));
-        }
+fn accent(app: &App) -> Style {
+    let style = Style::default().add_modifier(Modifier::BOLD);
+    if app.no_color {
+        style
+    } else {
+        style.fg(Color::Cyan)
     }
-    let title = format!(
-        " Remxo │ {} │ Vault {} │ L1 ",
-        page_names[app.page],
-        match (app.vault_locked, app.language) {
-            (true, crate::config::UiLanguage::En) => "LOCKED",
-            (false, crate::config::UiLanguage::En) => "UNLOCKED",
-            (true, crate::config::UiLanguage::ZhCn) => "已锁定",
-            (false, crate::config::UiLanguage::ZhCn) => "已解锁",
+}
+
+fn highlight(app: &App) -> Style {
+    if app.no_color {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+fn visible(value: &str) -> String {
+    crate::redact::sanitize(value)
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
+fn ellipsize(value: &str, width: usize) -> String {
+    if crate::text_input::display_width(value) <= width {
+        return value.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut shortened = String::new();
+    let mut used = 0;
+    for character in value.chars() {
+        let next = crate::text_input::display_width(character.encode_utf8(&mut [0; 4]));
+        if used + next > width - 1 {
+            break;
         }
-    );
+        shortened.push(character);
+        used += next;
+    }
+    shortened.push('…');
+    shortened
+}
+
+fn draw(frame: &mut ratatui::Frame, app: &App, config: Option<&Config>) {
+    let area = frame.area();
+    if area.width < 40 || area.height < 14 {
+        frame.render_widget(
+            Paragraph::new(app.language.text(
+                "Remxo: enlarge terminal to 40 x 14. q quits.",
+                "Remxo：请将终端放大至 40 x 14；q 退出。",
+            ))
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let columns = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(2),
+        Constraint::Length(4),
+    ])
+    .split(area);
+    let vault = if !app.broker_available {
+        app.language.text("unavailable", "不可用")
+    } else if app.vault_locked {
+        app.language.text("locked", "已锁定")
+    } else {
+        app.language.text("unlocked", "已解锁")
+    };
+    let page_names = pages(app.language);
+    let nav = if area.width >= 90 {
+        Line::from(
+            page_names
+                .iter()
+                .enumerate()
+                .flat_map(|(index, name)| {
+                    [
+                        Span::styled(
+                            format!(" {} {name} ", index + 1),
+                            if index == app.page {
+                                highlight(app)
+                            } else {
+                                Style::default()
+                            },
+                        ),
+                        Span::raw(" "),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Line::from(vec![
+            Span::styled(
+                format!(" {} {} ", app.page + 1, page_names[app.page]),
+                highlight(app),
+            ),
+            Span::raw(
+                app.language
+                    .text("  Tab / 1-7: pages  ?: help", "  Tab / 1-7：页面  ?：帮助"),
+            ),
+        ])
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(tab_spans))
-            .block(Block::default().borders(Borders::ALL).title(title)),
+        Paragraph::new(vec![
+            Line::from(format!(
+                " {}: {}  |  {}: {}",
+                app.language.text("Page", "页面"),
+                page_names[app.page],
+                app.language.text("Vault", "Vault"),
+                vault
+            )),
+            nav,
+        ])
+        .block(Block::default().borders(Borders::ALL).title(" Remxo · L1 ")),
         columns[0],
     );
     match app.page {
         0 => draw_hosts(frame, app, config, columns[1]),
-        1 => draw_lines(
-            frame,
-            app.language.text("Tunnels", "隧道"),
-            app.tunnels
-                .iter()
-                .map(|item| {
-                    format!(
-                        "{}  {}  {}  {:?}",
-                        item.id, item.host, item.argument, item.kind
-                    )
-                })
-                .collect(),
-            columns[1],
-        ),
-        2 => draw_lines(
-            frame,
-            app.language.text("Tasks", "任务"),
-            app.tasks
-                .iter()
-                .map(|item| {
-                    format!(
-                        "{}  {}  {:?}  {:?}",
-                        item.id, item.host, item.state, item.error
-                    )
-                })
-                .collect(),
-            columns[1],
-        ),
-        3 => draw_lines(
-            frame,
-            app.language.text("One-time approvals", "一次性审批"),
-            app.approvals
-                .iter()
-                .map(|item| {
-                    format!(
-                        "{}  {}  approved={}  expires={}",
-                        item.id, item.host, item.approved, item.expires_at
-                    )
-                })
-                .collect(),
-            columns[1],
-        ),
-        4 => draw_lines(
-            frame,
-            app.language.text("Audit metadata", "审计元数据"),
-            app.audit
-                .iter()
-                .map(|item| {
-                    format!(
-                        "{}  {}  {}  {}  exit={:?}  {}",
-                        item.time,
-                        item.host,
-                        item.operation,
-                        item.decision,
-                        item.exit_code,
-                        item.request_digest
-                    )
-                })
-                .collect(),
-            columns[1],
-        ),
-        5 => draw_lines(
-            frame,
-            app.language.text("Encrypted backup", "加密备份"),
-            vec![
-                app.language
-                    .text(
-                        "Use remxo backup create|verify|restore with a hidden backup password.",
-                        "使用 remxo backup create|verify|restore，并通过隐藏提示输入备份密码。",
-                    )
-                    .into(),
-                app.language
-                    .text(
-                        "Backups contain no sockets, runtime approvals, sessions, logs, or plaintext DEK.",
-                        "备份不包含套接字、运行时审批、会话、日志或明文 DEK。",
-                    )
-                    .into(),
-            ],
-            columns[1],
-        ),
+        1 => draw_lines(frame, app, app.language.text("Tunnels", "隧道"),
+            app.tunnels.iter().map(|item| format!("{}  {:?}  {}\n{}", visible(&item.host), item.kind, visible(&item.argument), visible(&item.id))).collect(), columns[1]),
+        2 => draw_lines(frame, app, app.language.text("Tasks", "任务"),
+            app.tasks.iter().map(|item| format!("{}  {:?}  {}\n{}  {}", visible(&item.host), item.state, visible(&item.operation), visible(&item.id),
+                visible(item.error.as_deref().unwrap_or_default()))).collect(), columns[1]),
+        3 => draw_lines(frame, app, app.language.text("One-time approvals", "一次性审批"),
+            app.approvals.iter().map(|item| format!("{}  {}  {}\n{}  {} {}", visible(&item.host), visible(&item.operation),
+                if item.approved { app.language.text("Approved", "已批准") } else { app.language.text("Pending", "待批准") },
+                visible(&item.id), app.language.text("expires", "过期"), item.expires_at)).collect(), columns[1]),
+        4 => draw_lines(frame, app, app.language.text("Audit metadata", "审计元数据"),
+            app.audit.iter().map(|item| format!("{}  {}  {}  {}\n{}  exit={:?}  {}", item.time.format("%m-%d %H:%M:%S"),
+                visible(&item.host), visible(&item.operation), visible(&item.decision), visible(&item.request_digest), item.exit_code, visible(&item.status))).collect(), columns[1]),
+        5 => draw_lines(frame, app, app.language.text("Encrypted backup", "加密备份"), vec![
+            app.language.text("Create: remxo backup create <file>", "创建：remxo backup create <file>").into(),
+            app.language.text("Verify / restore: remxo backup verify|restore <file>", "验证 / 恢复：remxo backup verify|restore <file>").into(),
+            app.language.text("Use the CLI's hidden password prompt. Backups exclude sessions, approvals, logs and plaintext keys.",
+                "通过 CLI 隐藏提示输入密码。备份不包含会话、审批、日志及明文密钥。").into(),
+        ], columns[1]),
         6 => {
-            let lines = config
-                .map(|config| {
-                    vec![
-                        format!("timeout = {}s", config.settings.timeout_seconds),
-                        format!("max_output = {} bytes", config.settings.max_output),
-                        format!("allow_ad_hoc = {}", config.settings.allow_ad_hoc),
-                        format!(
-                            "language = {}",
-                            match config.settings.language {
-                                crate::config::UiLanguage::En => "en",
-                                crate::config::UiLanguage::ZhCn => "zh-CN",
-                            }
-                        ),
-                        config.settings.language.text(
-                            "Security level: L1 (same-user Broker, not L2 isolation)",
-                            "安全级别：L1（同用户 Broker，不是 L2 隔离）",
-                        )
-                        .into(),
-                        config.settings.language.text(
-                            "e/Enter: switch language · +/-: timeout · [/]: output limit (changes save immediately)",
-                            "e/Enter 切换语言 · +/- 调整超时 · [/] 调整输出上限（更改后立即保存）",
-                        )
-                        .into(),
-                    ]
-                })
-                .unwrap_or_else(|| {
-                    vec![
-                        app.language
-                            .text("Config unavailable", "配置不可用")
-                            .into(),
-                    ]
-                });
-            draw_lines(
-                frame,
-                app.language.text("Settings", "设置"),
-                lines,
-                columns[1],
-            );
+            let lines = config.map(|config| vec![
+                format!("{}: {}", app.language.text("Language", "语言"), if config.settings.language == crate::config::UiLanguage::ZhCn { "zh-CN" } else { "en" }),
+                format!("{}: {}s", app.language.text("Timeout", "超时"), config.settings.timeout_seconds),
+                format!("{}: {} bytes", app.language.text("Output limit", "输出上限"), config.settings.max_output),
+                format!("{}: {}", app.language.text("Ad hoc hosts", "临时主机"), config.settings.allow_ad_hoc),
+                app.language.text("Security level: L1 (same-user Broker)", "安全级别：L1（同用户 Broker）").into(),
+                app.language.text("Changes save immediately; the previous config is backed up.", "更改立即保存，并备份原配置。").into(),
+            ]).unwrap_or_else(|| vec![app.language.text("Config unavailable", "配置不可用").into()]);
+            draw_lines(frame, app, app.language.text("Settings", "设置"), lines, columns[1]);
         }
         _ => {}
     }
+    let hints = if app.searching {
+        app.language.text(
+            "Type to filter · Enter apply · Esc clear",
+            "输入筛选 · Enter 应用 · Esc 清除",
+        )
+    } else if app.page == 0 && area.width < 60 {
+        app.language.text(
+            "a e t / Enter SSH · ? help · q quit",
+            "a添加 e编辑 t测试 /搜索 ?帮助 q退出",
+        )
+    } else if app.page == 0 && area.width < 80 {
+        app.language.text(
+            "a add e edit t test / find Enter SSH ? help q quit",
+            "a 添加 e 编辑 t 测试 / 搜索 Enter SSH ? 帮助 q 退出",
+        )
+    } else if app.page == 0 {
+        app.language.text(
+            "a add · e edit · t test · / search · Enter SSH · ? help · q quit",
+            "a 添加 · e 编辑 · t 测试 · / 搜索 · Enter SSH · ? 帮助 · q 退出",
+        )
+    } else if app.page == 6 {
+        app.language.text(
+            "e/Enter language · +/- timeout · [/] output · ? help · q quit",
+            "e/Enter 语言 · +/- 超时 · [/] 输出 · ? 帮助 · q 退出",
+        )
+    } else {
+        app.language.text(
+            "↑↓/j/k select · PgUp/PgDn scroll · r refresh · ? help · q quit",
+            "↑↓/j/k 选择 · PgUp/PgDn 翻页 · r 刷新 · ? 帮助 · q 退出",
+        )
+    };
     frame.render_widget(
-        Paragraph::new(format!(
-            "{}\n{}",
-            app.message,
-            if app.page == 6 {
-                app.language.text(
-                    "Settings: e/Enter language · +/- timeout · [/] max output (atomic save, config backed up)",
-                    "设置：e/Enter 语言 · +/- 超时 · [/] 输出上限（原子保存并备份配置）",
-                )
-            } else {
-                app.language.text(
-                    "1-7/Tab pages │ ↑↓ select │ a add │ e edit │ t test │ / search │ Enter SSH │ u unlock │ l lock │ q/Esc/Ctrl+C quit",
-                    "1-7/Tab 页面 │ ↑↓ 选择 │ a 添加 │ e 编辑 │ t 测试 │ / 搜索 │ Enter SSH │ u 解锁 │ l 锁定 │ q/Esc/Ctrl+C 退出",
-                )
-            }
-        ))
+        Paragraph::new(vec![
+            Line::from(visible(&app.message)),
+            Line::from(Span::styled(hints, accent(app))),
+        ])
         .block(Block::default().borders(Borders::ALL)),
         columns[2],
     );
+    if app.help {
+        draw_help(frame, app);
+    }
 }
 
-fn draw_hosts(
-    frame: &mut ratatui::Frame,
-    app: &App,
-    config: Option<&Config>,
-    area: ratatui::layout::Rect,
-) {
+fn auth_label(host: &Host, app: &App) -> &'static str {
+    if host.transport == TransportKind::Telnet {
+        return app.language.text("INSECURE", "不安全");
+    }
+    match host.auth {
+        AuthMode::OpensshConfig => app.language.text("OpenSSH config", "OpenSSH 配置"),
+        AuthMode::ExternalAgent => app.language.text("SSH agent", "SSH Agent"),
+        AuthMode::VaultPassword => app.language.text("Vault password", "Vault 密码"),
+        AuthMode::VaultKey => app.language.text("Vault key", "Vault 私钥"),
+    }
+}
+
+fn host_state(host: &Host, app: &App) -> &'static str {
+    if host.transport == TransportKind::Telnet {
+        app.language.text("INSECURE", "不安全")
+    } else if matches!(host.auth, AuthMode::VaultPassword | AuthMode::VaultKey) {
+        if !app.broker_available {
+            app.language.text("Vault unavailable", "Vault 不可用")
+        } else if app.vault_locked {
+            app.language.text("Vault locked", "Vault 已锁定")
+        } else {
+            app.language.text("Vault unlocked", "Vault 已解锁")
+        }
+    } else if host.auth == AuthMode::ExternalAgent {
+        if crate::transport::check_agent_available(host) {
+            app.language.text("Agent available", "Agent 可用")
+        } else {
+            app.language.text("Agent unavailable", "Agent 不可用")
+        }
+    } else {
+        app.language.text("OpenSSH config", "OpenSSH 配置")
+    }
+}
+
+fn endpoint(host: &Host) -> String {
+    if host.ssh_alias.is_some() {
+        visible(&host.destination())
+    } else {
+        format!("{}:{}", visible(&host.destination()), host.port)
+    }
+}
+
+fn draw_hosts(frame: &mut ratatui::Frame, app: &App, config: Option<&Config>, area: Rect) {
     let Some(config) = config else {
-        draw_lines(
+        draw_empty(
             frame,
+            app,
             app.language.text("Hosts", "主机"),
-            vec![
-                app.language
-                    .text(
-                        "Configuration missing or invalid; run remxo init or fix config.toml.",
-                        "配置缺失或无效；请运行 remxo init 或修复 config.toml。",
-                    )
-                    .into(),
-            ],
+            app.language.text(
+                "Configuration missing or invalid. Run remxo init or repair config.toml.",
+                "配置缺失或无效。请运行 remxo init 或修复 config.toml。",
+            ),
             area,
         );
         return;
     };
     let aliases = filtered_hosts(config, app.search.value());
+    let compact_filter = area.height < 8;
+    let regions = Layout::vertical([
+        Constraint::Length(if compact_filter { 1 } else { 3 }),
+        Constraint::Min(1),
+    ])
+    .split(area);
+    let prefix = app.language.text("Filter: ", "筛选：");
+    let width = regions[0]
+        .width
+        .saturating_sub(
+            if compact_filter { 0 } else { 2 } + crate::text_input::display_width(prefix) as u16,
+        )
+        .max(1) as usize;
+    let (filter, cursor) = app.search.window(width, None);
+    let filter = visible(&filter);
+    let filter_widget = Paragraph::new(format!("{prefix}{filter}"));
+    frame.render_widget(
+        if compact_filter {
+            filter_widget
+        } else {
+            filter_widget.block(Block::default().borders(Borders::ALL).title(format!(
+                " {} · {}/{} ",
+                app.language.text("Hosts", "主机"),
+                aliases.len(),
+                config.hosts.len()
+            )))
+        },
+        regions[0],
+    );
+    if app.searching && regions[0].width > 2 && regions[0].height > 0 {
+        let inset = if compact_filter { 0 } else { 1 };
+        let x = (regions[0].x
+            + inset
+            + crate::text_input::display_width(prefix) as u16
+            + cursor as u16)
+            .min(regions[0].right().saturating_sub(2));
+        frame.set_cursor_position((x, regions[0].y + inset));
+    }
+    if aliases.is_empty() {
+        draw_empty(
+            frame,
+            app,
+            app.language.text("Hosts", "主机"),
+            if config.hosts.is_empty() {
+                app.language.text(
+                    "No hosts yet. Press a to add your first connection.",
+                    "还没有主机。按 a 添加第一个连接。",
+                )
+            } else {
+                app.language.text(
+                    "No matching hosts. Press / to change the filter or Esc to clear it.",
+                    "没有匹配的主机。按 / 修改筛选，或按 Esc 清除。",
+                )
+            },
+            regions[1],
+        );
+        return;
+    }
+    let panels = if area.width >= 110 {
+        Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(regions[1])
+            .to_vec()
+    } else {
+        vec![regions[1]]
+    };
+    let compact = panels[0].width < 65;
+    // Reserve the borders, the selection marker and the one-cell column gaps.
+    let available = panels[0].width.saturating_sub(if compact { 5 } else { 6 });
+    let widths = if compact {
+        let alias = (u32::from(available) * 35 / 100) as u16;
+        vec![alias, available - alias]
+    } else {
+        let alias = (u32::from(available) * 27 / 100) as u16;
+        let destination = (u32::from(available) * 42 / 100) as u16;
+        vec![alias, destination, available - alias - destination]
+    };
     let rows = aliases.iter().filter_map(|alias| {
         config.hosts.get(*alias).map(|host| {
-            let agent = if host.auth == crate::config::AuthMode::ExternalAgent {
-                crate::transport::check_agent_available(host)
+            let alias = host.number.map_or_else(
+                || visible(alias),
+                |number| format!("{} #{number}", visible(alias)),
+            );
+            let values = if compact {
+                vec![alias, endpoint(host)]
             } else {
-                true
+                vec![alias, endpoint(host), auth_label(host, app).into()]
             };
-            Row::new(vec![
-                Cell::from((*alias).to_string()),
-                Cell::from(host.number.map(|n| n.to_string()).unwrap_or_default()),
-                Cell::from(host.environment.clone()),
-                Cell::from(format!("{:?}", host.transport)),
-                Cell::from(if host.transport == TransportKind::Telnet {
-                    app.language.text("INSECURE", "不安全").to_string()
-                } else if host.auth == crate::config::AuthMode::ExternalAgent {
-                    if agent {
-                        app.language.text("Agent available", "Agent 可用").into()
-                    } else {
-                        app.language
-                            .text("Agent unavailable", "Agent 不可用")
-                            .into()
-                    }
-                } else if matches!(
-                    host.auth,
-                    crate::config::AuthMode::VaultPassword | crate::config::AuthMode::VaultKey
-                ) {
-                    match (app.vault_locked, app.language) {
-                        (true, crate::config::UiLanguage::En) => "Vault locked".into(),
-                        (false, crate::config::UiLanguage::En) => "Vault unlocked".into(),
-                        (true, crate::config::UiLanguage::ZhCn) => "Vault 已锁定".into(),
-                        (false, crate::config::UiLanguage::ZhCn) => "Vault 已解锁".into(),
-                    }
-                } else {
-                    app.language.text("OpenSSH config", "OpenSSH 配置").into()
-                }),
-            ])
+            let cells = values
+                .into_iter()
+                .zip(&widths)
+                .map(|(value, width)| Cell::from(ellipsize(&value, *width as usize)));
+            Row::new(cells)
         })
     });
-    let filter_prefix = format!(
-        "{} — {}: ",
-        app.language.text("Hosts", "主机"),
-        app.language.text("filter", "筛选")
-    );
-    let (filter, filter_cursor) = if app.searching {
-        app.search
-            .window(area.width.saturating_sub(12).max(1) as usize, None)
-    } else {
-        (app.search.value().to_string(), 0)
-    };
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(24),
-            Constraint::Length(7),
-            Constraint::Percentage(18),
-            Constraint::Length(11),
-            Constraint::Percentage(40),
-        ],
-    )
-    .header(
-        Row::new([
+    let headers = if compact {
+        vec![
             app.language.text("Alias", "别名"),
-            app.language.text("Number", "编号"),
-            app.language.text("Environment", "环境"),
-            app.language.text("Transport", "传输"),
-            app.language.text("State", "状态"),
-        ])
-        .style(if app.no_color {
-            Style::default()
-        } else {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        }),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("{filter_prefix}{filter}")),
-    )
-    .row_highlight_style(if app.no_color {
-        Style::default().add_modifier(Modifier::BOLD)
+            app.language.text("Destination", "目标"),
+        ]
     } else {
-        Style::default().bg(Color::DarkGray)
-    })
-    .highlight_symbol(if app.no_color { " > " } else { "" });
-    let mut state = TableState::default()
-        .with_selected(Some(app.selected.min(aliases.len().saturating_sub(1))));
-    frame.render_stateful_widget(table, area, &mut state);
-    if app.searching {
-        let x = (area.x
-            + 1
-            + crate::text_input::display_width(&filter_prefix) as u16
-            + filter_cursor as u16)
-            .min(area.x + area.width.saturating_sub(2));
-        frame.set_cursor_position((x, area.y));
+        vec![
+            app.language.text("Alias", "别名"),
+            app.language.text("Destination", "目标"),
+            app.language.text("Authentication", "认证"),
+        ]
+    };
+    let selected = app.selected.min(aliases.len() - 1);
+    let table = Table::new(rows, widths.iter().copied().map(Constraint::Length))
+        .header(Row::new(headers).style(accent(app)))
+        .block(Block::default().borders(Borders::ALL).title(format!(
+            " {} · {}/{} ",
+            app.language.text("Connections", "连接"),
+            selected + 1,
+            aliases.len()
+        )))
+        .row_highlight_style(highlight(app))
+        .highlight_symbol("› ");
+    let mut state = TableState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(table, panels[0], &mut state);
+    if panels.len() > 1
+        && let Some(host) = config.hosts.get(aliases[selected])
+    {
+        let lines = vec![
+            Line::from(Span::styled(visible(aliases[selected]), accent(app))),
+            Line::from(endpoint(host)),
+            Line::from(""),
+            Line::from(format!(
+                "{}: {}",
+                app.language.text("Auth", "认证"),
+                auth_label(host, app)
+            )),
+            Line::from(host_state(host, app)),
+            Line::from(format!(
+                "{}: {}",
+                app.language.text("Environment", "环境"),
+                visible(&host.environment)
+            )),
+            Line::from(format!(
+                "{}: {}",
+                app.language.text("Tags", "标签"),
+                visible(&host.tags.join(", "))
+            )),
+            Line::from(format!(
+                "{}: {:?}",
+                app.language.text("Shell", "Shell"),
+                host.shell
+            )),
+            Line::from(format!(
+                "{}: {:?}",
+                app.language.text("Approval", "审批"),
+                host.approval
+            )),
+            Line::from(format!(
+                "{}: {:?}",
+                app.language.text("Raw commands", "原始命令"),
+                host.raw_mode
+            )),
+            Line::from(""),
+            Line::from(app.language.text(
+                "Enter: SSH · t: test · e: edit",
+                "Enter：SSH · t：测试 · e：编辑",
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(app.language.text(" Host details ", " 主机详情 ")),
+            ),
+            panels[1],
+        );
     }
 }
 
-fn draw_lines(
-    frame: &mut ratatui::Frame,
-    title: &str,
-    lines: Vec<String>,
-    area: ratatui::layout::Rect,
-) {
-    let items = if lines.is_empty() {
-        vec![ListItem::new("No entries")]
-    } else {
-        lines.into_iter().map(ListItem::new).collect()
-    };
+fn draw_empty(frame: &mut ratatui::Frame, _app: &App, title: &str, message: &str, area: Rect) {
     frame.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
+        Paragraph::new(format!("\n {message}"))
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .style(Style::default()),
         area,
+    );
+}
+
+fn draw_lines(frame: &mut ratatui::Frame, app: &App, title: &str, lines: Vec<String>, area: Rect) {
+    if lines.is_empty() {
+        let message = if !app.broker_available && (1..=3).contains(&app.page) {
+            app.language.text(
+                "Broker unavailable. Press r to refresh; u unlocks the Vault.",
+                "Broker 不可用。按 r 刷新；u 解锁 Vault。",
+            )
+        } else {
+            match app.page {
+                1 => app.language.text(
+                    "No active tunnels. Manage them with remxo tunnel.",
+                    "没有活动隧道。使用 remxo tunnel 管理。",
+                ),
+                2 => app.language.text(
+                    "No tasks yet. Start a long-running command with remxo task start.",
+                    "还没有任务。使用 remxo task start 启动长任务。",
+                ),
+                3 => app.language.text(
+                    "No pending approvals. Requests requiring human approval appear here.",
+                    "没有待处理的审批。需要人工确认的请求会显示在这里。",
+                ),
+                4 => app.language.text(
+                    "No audit events yet. Operation metadata will appear here.",
+                    "还没有审计记录。执行操作后会在这里显示元数据。",
+                ),
+                _ => app.language.text("No entries", "暂无记录"),
+            }
+        };
+        draw_empty(frame, app, title, message, area);
+        return;
+    }
+    let selected = app.selected.min(lines.len() - 1);
+    let title = format!(" {title} · {}/{} ", selected + 1, lines.len());
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(
+        List::new(
+            lines
+                .into_iter()
+                .map(|line| ListItem::new(crate::redact::sanitize(&line)))
+                .collect::<Vec<_>>(),
+        )
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .highlight_style(highlight(app))
+        .highlight_symbol("› "),
+        area,
+        &mut state,
+    );
+}
+
+fn draw_help(frame: &mut ratatui::Frame, app: &App) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).min(92);
+    let height = area.height.saturating_sub(2).min(20);
+    let modal = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let lines = if area.width < 64 || area.height < 20 {
+        if app.language == crate::config::UiLanguage::ZhCn {
+            vec![
+                "Tab/1-7 页面 · ↑↓/jk 选择",
+                "Home/End · PgUp/PgDn 翻页",
+                "a 添加 e 编辑 t 测试 Enter SSH",
+                "/ 搜索 · Esc 清除",
+                "u 解锁 l 锁定 r 刷新",
+                "?/Esc 关闭帮助 · Ctrl+C 退出",
+            ]
+        } else {
+            vec![
+                "Tab/1-7 pages · Up/Down/jk select",
+                "Home/End · PgUp/PgDn scroll",
+                "a add e edit t test Enter SSH",
+                "/ search · Esc clear",
+                "u unlock l lock r refresh",
+                "?/Esc close help · Ctrl+C quit",
+            ]
+        }
+    } else if app.language == crate::config::UiLanguage::ZhCn {
+        vec![
+            "1-7 / Tab / Shift+Tab   切换页面",
+            "↑↓ / j k   选择   Home / End   首项 / 末项",
+            "PgUp / PgDn   翻页    r   刷新",
+            "",
+            "主机：a 添加 · e 编辑 · t 测试 · Enter SSH",
+            "/ 搜索别名、编号、目标、用户、环境或标签",
+            "搜索中 Enter 应用；Esc 清除筛选",
+            "",
+            "u 解锁 Vault · l 锁定 Vault",
+            "设置：e / Enter 切换语言；+/- 超时；[/] 输出上限",
+            "审批及备份操作通过 CLI 执行。",
+            "L1 同用户 Broker；远程输出不可信。",
+            "",
+            "? / Esc / Enter 关闭帮助；q 退出主界面；Ctrl+C 退出",
+        ]
+    } else {
+        vec![
+            "1-7 / Tab / Shift+Tab   Switch pages",
+            "Up/Down / j k   Select   Home / End   First / last",
+            "PgUp / PgDn   Scroll    r   Refresh",
+            "",
+            "Hosts: a add · e edit · t test · Enter SSH",
+            "/ Search alias, number, destination, user, environment or tag",
+            "Enter applies search; Esc clears the filter",
+            "",
+            "u Unlock Vault · l Lock Vault",
+            "Settings: e / Enter language; +/- timeout; [/] output limit",
+            "Manage approvals and backups through the CLI.",
+            "L1 same-user Broker; remote output is untrusted.",
+            "",
+            "? / Esc / Enter close help; q quits main view; Ctrl+C quits",
+        ]
+    };
+    frame.render_widget(Clear, modal);
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(app.language.text(" Keyboard shortcuts ", " 键盘快捷键 "))
+                    .border_style(accent(app)),
+            ),
+        modal,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn fixture() -> Config {
+        let mut config = Config::default();
+        config.hosts.insert(
+            "build".into(),
+            Host {
+                number: Some(42),
+                hostname: Some("build.example.test".into()),
+                username: Some("DeployUser".into()),
+                port: 2222,
+                environment: "Staging".into(),
+                tags: vec!["Rust".into(), "北京".into()],
+                auth: AuthMode::VaultKey,
+                ..Host::default()
+            },
+        );
+        config.hosts.insert(
+            "production".into(),
+            Host {
+                ssh_alias: Some("ProdAlias".into()),
+                environment: "Production".into(),
+                ..Host::default()
+            },
+        );
+        config
+    }
+
+    fn render(app: &App, config: &Config, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, app, Some(config)))
+            .expect("render TUI");
+        terminal.backend().buffer().clone()
+    }
+
+    fn screen(buffer: &ratatui::buffer::Buffer) -> String {
+        if buffer.area.width == 0 {
+            return String::new();
+        }
+        buffer
+            .content()
+            .chunks(buffer.area.width as usize)
+            .map(|row| {
+                let mut text = String::new();
+                let mut covered = 0;
+                for cell in row {
+                    if covered > 0 {
+                        covered -= 1;
+                        continue;
+                    }
+                    text.push_str(cell.symbol());
+                    covered = crate::text_input::display_width(cell.symbol()).saturating_sub(1);
+                }
+                text
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn host_search_matches_connection_metadata_case_insensitively() {
+        let config = fixture();
+        for query in [
+            "BUILD",
+            "42",
+            "EXAMPLE",
+            "deployuser",
+            "staging",
+            "RUST",
+            "北京",
+            "  BUILD  ",
+        ] {
+            assert_eq!(
+                filtered_hosts(&config, query),
+                vec!["build"],
+                "query {query}"
+            );
+        }
+        assert_eq!(filtered_hosts(&config, "prodalias"), vec!["production"]);
+        assert!(filtered_hosts(&config, "no-match").is_empty());
+        assert_eq!(filtered_hosts(&config, " ").len(), 2);
+    }
+
+    #[test]
+    fn host_details_show_endpoint_authentication_and_policy() {
+        let config = fixture();
+        let app = App {
+            broker_available: true,
+            ..App::default()
+        };
+        let wide = screen(&render(&app, &config, 140, 30));
+        assert!(wide.contains("DeployUser@build.example.test:2222"));
+        assert!(wide.contains("Host details"));
+        assert!(wide.contains("Vault key"));
+        assert!(wide.contains("Vault locked"));
+        assert!(wide.contains("Approval: Writes"));
+        let row = wide
+            .lines()
+            .find(|line| line.contains("build #42"))
+            .expect("selected host row");
+        assert!(row.contains("DeployUser@build.example.test:2222") || row.contains('…'));
+        let narrow = screen(&render(&app, &config, 64, 24));
+        assert!(!narrow.contains("Host details"));
+        assert!(narrow.contains("Destination"));
+        assert!(narrow.contains("q quit"));
+        assert!(screen(&render(&app, &config, 40, 14)).contains("build #42"));
+        if let Some(directory) = std::env::var_os("REMXO_TUI_PREVIEW_DIR") {
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).expect("preview directory");
+            std::fs::write(directory.join("tui-preview-wide.txt"), &wide).expect("wide preview");
+            std::fs::write(directory.join("tui-preview-narrow.txt"), &narrow)
+                .expect("narrow preview");
+        }
+    }
+
+    #[test]
+    fn empty_hosts_and_unmatched_search_have_distinct_recovery_hints() {
+        let empty = screen(&render(&App::default(), &Config::default(), 90, 24));
+        assert!(empty.contains("Press a"));
+        let mut app = App::default();
+        app.search.paste("unknown-host").expect("test filter");
+        let filtered = screen(&render(&app, &fixture(), 90, 24));
+        assert!(filtered.contains("No matching hosts"));
+        assert!(filtered.contains("Esc"));
+        app.language = crate::config::UiLanguage::ZhCn;
+        assert!(
+            screen(&render(&app, &fixture(), 90, 24))
+                .replace(' ', "")
+                .contains("没有匹配的主机")
+        );
+    }
+
+    #[test]
+    fn selection_is_bounded_and_scrolls_to_the_last_host_and_task() {
+        let mut config = Config::default();
+        for index in 0..40 {
+            config.hosts.insert(
+                format!("host-{index:02}"),
+                Host {
+                    hostname: Some("192.0.2.10".into()),
+                    ..Host::default()
+                },
+            );
+        }
+        let mut app = App::default();
+        let count = item_count(&app, Some(&config));
+        navigate(&mut app, KeyCode::End, count, 5);
+        assert_eq!(app.selected, 39);
+        let last = screen(&render(&app, &config, 90, 20));
+        assert!(last.contains("host-39"));
+        assert!(!last.contains("host-00"));
+        navigate(&mut app, KeyCode::Down, 40, 5);
+        assert_eq!(app.selected, 39);
+        navigate(&mut app, KeyCode::PageUp, 40, 5);
+        assert_eq!(app.selected, 34);
+        switch_page(&mut app, 2);
+        assert_eq!(app.selected, 0);
+        app.tasks = (0..40)
+            .map(|index| TaskSummary {
+                id: format!("task-{index:02}"),
+                host: "test-host".into(),
+                operation: "exec".into(),
+                request_digest: "test-digest".into(),
+                state: crate::task::TaskState::Succeeded,
+                created_at: chrono::Utc::now(),
+                finished_at: None,
+                remote_exit_code: Some(0),
+                truncated: false,
+                error: None,
+            })
+            .collect();
+        let count = item_count(&app, Some(&config));
+        navigate(&mut app, KeyCode::End, count, 5);
+        let last = screen(&render(&app, &config, 90, 20));
+        assert!(last.contains("task-39"));
+        assert!(!last.contains("task-00"));
+        navigate(&mut app, KeyCode::Home, count, 5);
+        assert_eq!(app.selected, 0);
+        navigate(&mut app, KeyCode::Up, count, 5);
+        assert_eq!(app.selected, 0);
+        navigate(&mut app, KeyCode::End, 0, 5);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn all_pages_render_both_languages_help_and_no_color_at_small_sizes() {
+        let config = fixture();
+        for language in [
+            crate::config::UiLanguage::En,
+            crate::config::UiLanguage::ZhCn,
+        ] {
+            for page in 0..7 {
+                for (width, height) in [
+                    (0, 0),
+                    (1, 1),
+                    (20, 5),
+                    (40, 10),
+                    (40, 14),
+                    (64, 20),
+                    (80, 24),
+                    (140, 36),
+                ] {
+                    for help in [false, true] {
+                        let app = App {
+                            language,
+                            page,
+                            help,
+                            no_color: true,
+                            ..App::default()
+                        };
+                        let buffer = render(&app, &config, width, height);
+                        assert!(
+                            buffer
+                                .content()
+                                .iter()
+                                .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+                        );
+                        if width >= 40 && height >= 14 {
+                            let text = screen(&buffer);
+                            let expected = if help {
+                                language.text("Keyboard shortcuts", "键盘快捷键")
+                            } else {
+                                "Remxo"
+                            };
+                            assert!(
+                                text.replace(' ', "").contains(&expected.replace(' ', "")),
+                                "page {page}, {width}x{height}, {language:?}, help {help}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broker_failure_clears_unlocked_indicator_and_runtime_data() {
+        let mut app = App {
+            broker_available: true,
+            vault_locked: false,
+            ..App::default()
+        };
+        app.tunnels.push(TunnelSummary {
+            id: "test-tunnel".into(),
+            host: "test-host".into(),
+            kind: crate::tunnel::TunnelKind::Local,
+            argument: "127.0.0.1:8080:localhost:80".into(),
+            created_at: chrono::Utc::now(),
+        });
+        broker_unavailable(&mut app);
+        assert!(app.vault_locked);
+        assert!(!app.broker_available);
+        assert!(app.tunnels.is_empty());
+        let text = screen(&render(&app, &fixture(), 140, 24));
+        assert!(text.contains("Vault unavailable"));
+        assert!(!text.contains("unlocked"));
+    }
+
+    #[test]
+    fn untrusted_metadata_is_redacted_and_terminal_controls_are_escaped() {
+        let mut config = fixture();
+        let host = config.hosts.get_mut("build").expect("fixture host");
+        host.environment = "test\u{1b}[2J".into();
+        host.tags = vec!["password=test-only-value\r\nforged-row".into()];
+        let app = App {
+            message: "test\u{1b}[2J".into(),
+            ..App::default()
+        };
+        let text = screen(&render(&app, &config, 160, 32));
+        assert!(text.contains("\\x1b[2J"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("test-only-value"));
+        assert!(text.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn clipped_cells_use_an_ellipsis_without_splitting_wide_characters() {
+        assert_eq!(ellipsize("server:2222", 11), "server:2222");
+        assert_eq!(ellipsize("server:2222", 10), "server:22…");
+        assert_eq!(ellipsize("北京主机", 5), "北京…");
+        assert_eq!(ellipsize("北京", 1), "…");
+        assert_eq!(ellipsize("server", 0), "");
+    }
 
     #[test]
     fn settings_changes_are_bounded_persistent_and_preserve_hosts() {

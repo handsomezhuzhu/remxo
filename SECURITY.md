@@ -59,6 +59,8 @@ Vault 私钥仅在 OpenSSH 需要时通过单 Secret RPC 取出，并写入数�
 
 ### TUI 向导保存顺序
 
+主 TUI 的主机详情、搜索和列表滚动仅展示元数据；不会后台探测远程主机，也不会在审批页自动批准请求。Broker 状态刷新失败时清除旧运行列表，并显示 Vault 不可用，不沿用旧的已解锁状态。快捷键帮助、字段说明、宽度自适应和无颜色模式不改变授权或凭据保存顺序；缩放终端后的密码字段仍仅显示掩码。终端中的远程文本仍是不可信数据，脱敏不保证识别所有秘密。
+
 向导的密码/口令字段仅显示 `*` 掩码和可编辑光标；终端 ECHO 关闭，秘密值不显示。私钥路径作为可见非秘密字段输入。新建 Host 的 Test 和 Save 都先导入 Vault 凭据，未保存 test 使用 pending Host。Test 失败、保存前失败或 Esc 不写 Host，但已经导入的秘密仍加密留在 Vault；这不是 Vault + Host 的全事务。直接 Save 在 SSH 凭据成功后写 Host，不要求先成功 Test。sudo 在 Host 保存后独立配置，失败只产生后续修复提示，不回滚 Host。
 
 编辑已有 Host 固定 alias，执行 expected-Host 防陈旧覆盖检查；非秘密修改沿用现有凭据。显式轮换使用新的版本化 credential stem，配置保存前不改写旧 Host 当前引用的秘密。旧凭据仍加密保留，不承诺跨配置/Vault 整体回滚或自动安全删除。保存并测试先保存编辑，再通过正式登记 Host 执行测试；已登记 alias 不使用 pending Host。测试失败不回滚已保存的配置。
@@ -107,3 +109,5 @@ Vault 私钥仅在 OpenSSH 需要时通过单 Secret RPC 取出，并写入数�
 ## 依赖审计说明
 
 2026-11-07 对提交的 `Cargo.lock` 执行了 `cargo audit`，没有返回已知漏洞；RustSec 报告 `RUSTSEC-2025-0069`：`daemonize` 被标记为 unmaintained。该库仅用于 Unix Broker 会话分离，非密码学实现。此警告不等于当前没有漏洞或已获维护者背书，也不能覆盖后续认证改动。CI 保留并显示审计结果，不添加忽略规则。后续应评估维护中替代方案或迁移实现，并在替换后重新验证 PTY 生命周期。
+
+2026-12-03 对本轮未修改的锁文件重新执行 `cargo audit`，退出成功且未报告漏洞；警告为 `chrono` unmaintained（RUSTSEC-2026-0543）、`daemonize` unmaintained（RUSTSEC-2025-0069）和 `pin-project-lite` 0.2.17 yanked。本轮没有忽略这些警告，也没有替换 Broker 分离实现；完整边界仍以上文和 TESTING.md 为准。

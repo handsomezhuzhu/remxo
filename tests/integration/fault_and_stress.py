@@ -468,17 +468,26 @@ class FaultAndStressTests(unittest.TestCase):
         self.assertFalse(marker.exists(), "remote-looking injection created a local marker")
 
     def test_eight_concurrent_json_clients_execute_once_with_unique_request_ids(self) -> None:
-        self.write_fake(
-            "while ! mkdir \"$REMXO_TEST_FAKE_LOCK\" 2>/dev/null; do sleep 0.01; done\n"
-            "count=0\n"
-            "if [ -f \"$REMXO_TEST_FAKE_COUNTER\" ]; then\n"
-            "  IFS= read -r count < \"$REMXO_TEST_FAKE_COUNTER\"\n"
-            "fi\n"
-            "count=$((count + 1))\n"
-            "printf '%s\\n' \"$count\" > \"$REMXO_TEST_FAKE_COUNTER\"\n"
-            "rmdir \"$REMXO_TEST_FAKE_LOCK\"\n"
-            "printf 'read-ok\\n'"
+        # Count executions under a kernel file lock rather than an external
+        # mkdir/rmdir semaphore: some coreutils implementations admit competing
+        # mkdir calls, making the fixture lose increments independently of Remxo.
+        self.fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import fcntl\n"
+            "import os\n"
+            "from pathlib import Path\n"
+            "counter = Path(os.environ['REMXO_TEST_FAKE_COUNTER'])\n"
+            "with open(os.environ['REMXO_TEST_FAKE_LOCK'], 'a') as lock:\n"
+            "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "    try:\n"
+            "        count = int(counter.read_text(encoding='ascii').strip())\n"
+            "    except FileNotFoundError:\n"
+            "        count = 0\n"
+            "    counter.write_text(str(count + 1) + '\\n', encoding='ascii')\n"
+            "print('read-ok')\n",
+            encoding="utf-8",
         )
+        self.fake_ssh.chmod(0o700)
 
         def one_request(_: int) -> tuple[subprocess.CompletedProcess[bytes], dict]:
             return self._run_json(("fake", "cat", "registered-input"), timeout=15)

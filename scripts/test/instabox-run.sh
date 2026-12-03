@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Documented development-only one-shot test (never used by GitHub Actions).
-# CI uses runs-on: instabox-medium instead.
+# Optional legacy helper; CI and normal development tests do not require Instabox.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 

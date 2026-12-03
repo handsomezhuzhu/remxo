@@ -1941,8 +1941,118 @@ fn field_label(wizard: &Wizard, index: usize) -> &'static str {
 }
 
 fn pad_display(value: &str, width: usize) -> String {
-    let padding = width.saturating_sub(display_width(value));
-    format!("{value}{}", " ".repeat(padding))
+    let mut text = String::new();
+    let truncated = display_width(value) > width;
+    let limit = width.saturating_sub(usize::from(truncated));
+    for character in value.chars() {
+        if display_width(&text) + display_width(character.encode_utf8(&mut [0; 4])) > limit {
+            break;
+        }
+        text.push(character);
+    }
+    if truncated && width > 0 {
+        text.push('…');
+    }
+    text.push_str(&" ".repeat(width.saturating_sub(display_width(&text))));
+    text
+}
+
+fn field_hint(wizard: &Wizard) -> &'static str {
+    let language = wizard.language;
+    match wizard.focused {
+        0 if wizard.draft.editing => language.text(
+            "The saved alias stays fixed when editing.",
+            "编辑时保留已登记的主机别名。",
+        ),
+        0 => language.text(
+            "Choose a unique name, for example prod-01.",
+            "输入唯一的主机别名，例如 prod-01。",
+        ),
+        1 => language.text(
+            "Use an OpenSSH Host alias or connect directly to a hostname/IP.",
+            "选择复用 OpenSSH Host 别名，或直接连接主机名/IP。",
+        ),
+        2 => language.text(
+            "Enter the OpenSSH alias or hostname/IP for the selected connection mode.",
+            "按连接方式填写 OpenSSH 别名或主机名/IP。",
+        ),
+        3 => language.text(
+            "Leave empty to use the OpenSSH default user.",
+            "留空使用 OpenSSH 默认用户。",
+        ),
+        4 => language.text(
+            "SSH port: 1–65535. Changing it invalidates host-key confirmation.",
+            "SSH 端口范围为 1–65535；修改后需重新确认主机密钥。",
+        ),
+        5 => language.text(
+            "Use ←/→ to select OpenSSH config, external agent, or a Vault credential.",
+            "用 ←/→ 选择 OpenSSH 配置、外部 Agent 或 Vault 凭据。",
+        ),
+        6 => language.text(
+            "A unique positive number lets you connect with remxo <number>.",
+            "填写唯一的正整数，以便使用 remxo <编号> 连接。",
+        ),
+        7 => language.text(
+            "Group hosts by environment, for example development or production.",
+            "按环境区分主机，例如 development 或 production。",
+        ),
+        8 => language.text(
+            "Select the remote platform; automated commands currently require POSIX.",
+            "选择远端平台；当前自动化命令需要 POSIX。",
+        ),
+        9 => language.text(
+            "Raw-command policy is checked before execution; profiles remain available.",
+            "执行前检查原始命令策略；仍可使用命令模板。",
+        ),
+        10 => language.text(
+            "Use ←/→ to choose when a one-time human approval is required.",
+            "用 ←/→ 选择何时需要人工一次性审批。",
+        ),
+        11 => language.text(
+            "When enabled, an independent sudo password is requested after saving the host.",
+            "启用后，在保存主机后另行输入独立的 sudo 密码。",
+        ),
+        12 => language.text(
+            "Telnet is unencrypted. Continue only after explicitly accepting that risk.",
+            "Telnet 不加密；仅在明确接受风险后继续。",
+        ),
+        13 => language.text(
+            "Masked input. Existing credentials are kept unless you explicitly replace them.",
+            "输入仅显示掩码；未明确更换时保留已有凭据。",
+        ),
+        14 => language.text(
+            "Path to a regular private-key file, not .pub; quotes around paths are accepted.",
+            "填写常规私钥文件路径，不是 .pub；支持带引号的路径。",
+        ),
+        ACTION_FETCH_HOST_KEY => language.text(
+            "Fetch fingerprints for inspection. This does not trust the key.",
+            "获取指纹供核对；此操作不会信任密钥。",
+        ),
+        ACTION_TRUST_HOST_KEY => language.text(
+            "Verify fingerprints out of band before explicitly trusting the displayed keys.",
+            "通过独立渠道核对指纹，再明确信任显示的密钥。",
+        ),
+        ACTION_TEST_OR_SAVE_TEST if wizard.draft.editing => language.text(
+            "Save the edited host, then test its registered connection.",
+            "先保存编辑后的主机，再测试已登记的连接。",
+        ),
+        ACTION_TEST_OR_SAVE_TEST => language.text(
+            "Test without saving the host; imported credentials remain encrypted in Vault.",
+            "测试不保存主机；已导入的凭据仍以密文留在 Vault。",
+        ),
+        ACTION_SAVE => language.text(
+            "Save and stay here. A successful test is not required before saving.",
+            "保存后留在此处；保存前不要求测试成功。",
+        ),
+        ACTION_SAVE_EXIT => language.text(
+            "Save the host and return to the previous screen.",
+            "保存主机并返回上一界面。",
+        ),
+        _ => language.text(
+            "Leave setup; you will be asked whether to save changes.",
+            "离开配置；退出前会询问是否保存更改。",
+        ),
+    }
 }
 
 fn color(no_color: bool, color: Color) -> Style {
@@ -1954,10 +2064,32 @@ fn color(no_color: bool, color: Color) -> Style {
 }
 
 fn draw(frame: &mut ratatui::Frame, wizard: &Wizard) {
+    if frame.area().width < 48 || frame.area().height < 14 {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(crate::redact::sanitize(&wizard.message)),
+                Line::from(wizard.language.text(
+                    "Enlarge the terminal to at least 48 × 14 to edit this host. Esc: exit options.",
+                    "请将终端放大至至少 48 × 14 以编辑主机。Esc：退出选项。",
+                )),
+            ])
+            .wrap(Wrap { trim: true }),
+            frame.area(),
+        );
+        return;
+    }
+    let section = match wizard.focused {
+        0..=6 => wizard.language.text("1/3 Connection", "1/3 连接"),
+        7..=14 => wizard
+            .language
+            .text("2/3 Policy & credentials", "2/3 策略与凭据"),
+        _ => wizard.language.text("3/3 Review & save", "3/3 复核与保存"),
+    };
+    let footer_height = if frame.area().height >= 26 { 7 } else { 5 };
     let columns = Layout::vertical([
         Constraint::Length(4),
-        Constraint::Min(8),
-        Constraint::Length(5),
+        Constraint::Min(5),
+        Constraint::Length(footer_height),
     ])
     .split(frame.area());
     let header = Paragraph::new(vec![
@@ -1976,19 +2108,11 @@ fn draw(frame: &mut ratatui::Frame, wizard: &Wizard) {
                 "添加主机 · 连接 → 策略 → 复核",
             )
         }),
-        Line::from(Span::styled(
-            wizard.language.text(
-                "Remote execution for humans and agents · L1 local broker",
-                "面向人类与 Agent 的远程执行 · L1 本地 Broker",
-            ),
-            color(wizard.no_color, Color::DarkGray),
-        )),
     ])
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(wizard.language.text("Interactive setup", "交互式配置")),
-    );
+    .block(Block::default().borders(Borders::ALL).title(format!(
+        " {} · {section} ",
+        wizard.language.text("Interactive setup", "交互式配置")
+    )));
     frame.render_widget(header, columns[0]);
 
     let body = if columns[1].width >= 84 {
@@ -2052,12 +2176,13 @@ fn draw(frame: &mut ratatui::Frame, wizard: &Wizard) {
             })
         })
         .collect::<Vec<_>>();
-    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(
-        wizard.language.text(
-            "Fields · type to edit, ←/→ to change",
-            "字段 · 输入编辑，←/→ 切换选项",
-        ),
-    ));
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
+        " {} {}/{} · {} ",
+        wizard.language.text("Field", "字段"),
+        wizard.focused + 1,
+        LAST_FOCUS + 1,
+        wizard.language.text("Tab/↑↓ navigate", "Tab/↑↓ 切换"),
+    )));
     frame.render_widget(list, body[0]);
     if body.len() > 1 {
         draw_preview(frame, wizard, body[1]);
@@ -2074,20 +2199,14 @@ fn draw(frame: &mut ratatui::Frame, wizard: &Wizard) {
         },
     );
     let footer = Paragraph::new(vec![
-        Line::from(Span::styled(wizard.message.clone(), message_style)),
+        Line::from(Span::styled(crate::redact::sanitize(&wizard.message), message_style)),
+        Line::from(Span::styled(field_hint(wizard), color(wizard.no_color, Color::Cyan))),
         Line::from(Span::styled(
             wizard.language.text(
                 "↑/↓ fields · ←/→ cursor/options · Home/End · Backspace/Delete · Ctrl+L clear · Enter action",
                 "↑/↓ 字段 · ←/→ 光标/选项 · Home/End · 退格/Delete · Ctrl+L 清空 · Enter 执行操作",
             ),
             color(wizard.no_color, Color::Gray),
-        )),
-        Line::from(Span::styled(
-            wizard.language.text(
-                "OpenSSH auth belongs to OpenSSH. Secrets stay out of preview, argv, logs and audit.",
-                "认证由 OpenSSH 执行。秘密不会进入预览、argv、日志或审计。",
-            ),
-            color(wizard.no_color, Color::DarkGray),
         )),
     ])
     .block(
@@ -2104,6 +2223,7 @@ fn draw(frame: &mut ratatui::Frame, wizard: &Wizard) {
 
 fn draw_preview(frame: &mut ratatui::Frame, wizard: &Wizard, area: ratatui::layout::Rect) {
     let wizard_error = wizard.draft.host().err();
+    let invalid = wizard_error.is_some();
     let error_text = wizard_error
         .map(|error| crate::i18n::error_message(&error, wizard.language))
         .unwrap_or_else(|| {
@@ -2132,28 +2252,34 @@ fn draw_preview(frame: &mut ratatui::Frame, wizard: &Wizard, area: ratatui::layo
             color(wizard.no_color, Color::Cyan).add_modifier(Modifier::BOLD),
         )),
         Line::from(format!(
-            "alias: {}",
+            "{}: {}",
+            wizard.language.text("Alias", "别名"),
             crate::redact::escape_controls(wizard.draft.alias.value())
         )),
         Line::from(format!(
-            "connection: {}",
+            "{}: {}",
+            wizard.language.text("Connection", "连接方式"),
             wizard.draft.mode.label(wizard.language)
         )),
         Line::from(format!(
-            "address: {}",
+            "{}: {}",
+            wizard.language.text("Address", "地址"),
             if wizard.draft.address.is_empty() {
-                "(required)".into()
+                wizard.language.text("(required)", "（必填）").into()
             } else {
                 crate::redact::escape_controls(wizard.draft.address.value())
             }
         )),
         Line::from(format!(
-            "port: {} · host number: {}",
+            "{}: {} · {}: {}",
+            wizard.language.text("Port", "端口"),
             wizard.draft.port.value(),
+            wizard.language.text("Number", "编号"),
             wizard.draft.number.value()
         )),
         Line::from(format!(
-            "host key: {}",
+            "{}: {}",
+            wizard.language.text("Host key", "主机密钥"),
             if wizard.host_key_trusted {
                 wizard.language.text("trusted", "已信任")
             } else if wizard.host_keys.is_empty() {
@@ -2165,14 +2291,19 @@ fn draw_preview(frame: &mut ratatui::Frame, wizard: &Wizard, area: ratatui::layo
             }
         )),
         Line::from(format!(
-            "environment: {} · platform: {:?}",
+            "{}: {} · {}: {:?}",
+            wizard.language.text("Environment", "环境"),
             crate::redact::escape_controls(wizard.draft.environment.value()),
+            wizard.language.text("Platform", "平台"),
             wizard.draft.platform
         )),
         Line::from(Span::styled(auth, color(wizard.no_color, Color::Yellow))),
         Line::from(Span::styled(
             crate::redact::sanitize(&error_text),
-            color(wizard.no_color, Color::Green),
+            color(
+                wizard.no_color,
+                if invalid { Color::Red } else { Color::Green },
+            ),
         )),
         Line::from(""),
         Line::from(Span::styled(
@@ -2225,6 +2356,109 @@ fn draw_preview(frame: &mut ratatui::Frame, wizard: &Wizard, area: ratatui::layo
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn field_labels_fit_their_display_columns() {
+        for width in 0..35 {
+            for label in [
+                "SSH password / key passphrase",
+                "确认 Telnet 不加密风险",
+                "é主机",
+            ] {
+                let padded = pad_display(label, width);
+                assert_eq!(display_width(&padded), width);
+            }
+        }
+        assert_eq!(pad_display("Port", 6), "Port  ");
+        assert_eq!(pad_display("主机别名", 5), "主机…");
+    }
+
+    #[test]
+    fn exit_choices_stay_visible_on_a_small_terminal() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let paths = AppPaths::new(Some(directory.path().join("config.toml")))
+            .unwrap_or_else(|error| panic!("paths: {error}"));
+        Config::initialize(&paths.config).unwrap_or_else(|error| panic!("config: {error}"));
+        let mut wizard =
+            Wizard::new(&paths, None, None, true).unwrap_or_else(|error| panic!("wizard: {error}"));
+        for language in [
+            crate::config::UiLanguage::En,
+            crate::config::UiLanguage::ZhCn,
+        ] {
+            wizard.language = language;
+            wizard.handle_key(KeyCode::Esc);
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(47, 13))
+                .unwrap_or_else(|error| panic!("terminal: {error}"));
+            terminal
+                .draw(|frame| draw(frame, &wizard))
+                .unwrap_or_else(|error| panic!("draw: {error}"));
+            let buffer = terminal.backend().buffer();
+            let content = buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            let compact = content.replace(' ', "");
+            assert!(compact.contains(language.text("Entertoexitwithoutsaving", "Enter不保存退出")));
+            assert!(compact.contains(language.text("Esctocancel", "Esc取消")));
+        }
+    }
+
+    #[test]
+    fn wizard_resizes_with_masked_credentials_and_monochrome_styles() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let paths = AppPaths::new(Some(directory.path().join("config.toml")))
+            .unwrap_or_else(|error| panic!("paths: {error}"));
+        Config::initialize(&paths.config).unwrap_or_else(|error| panic!("config: {error}"));
+        let mut wizard = Wizard::new(&paths, Some("test-only-host".into()), None, true)
+            .unwrap_or_else(|error| panic!("wizard: {error}"));
+        wizard.draft.auth = AuthMode::VaultPassword;
+        wizard.draft.ssh_password = Some(
+            TextInput::with_value("test-only-hidden-wizard-value", 4096)
+                .unwrap_or_else(|error| panic!("test input: {error}")),
+        );
+        wizard.focused = 13;
+        for language in [
+            crate::config::UiLanguage::En,
+            crate::config::UiLanguage::ZhCn,
+        ] {
+            wizard.language = language;
+            for (width, height) in [(1, 1), (47, 13), (48, 14), (60, 18), (120, 36)] {
+                let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .unwrap_or_else(|error| panic!("terminal: {error}"));
+                terminal
+                    .draw(|frame| draw(frame, &wizard))
+                    .unwrap_or_else(|error| panic!("draw: {error}"));
+                let buffer = terminal.backend().buffer();
+                let content = buffer
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                // Never include the secret in an assertion failure message.
+                assert!(
+                    !content.contains(wizard.draft.ssh_password.as_ref().unwrap().value()),
+                    "secret rendered"
+                );
+                assert!(
+                    buffer
+                        .content()
+                        .iter()
+                        .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+                );
+                if width >= 48 && height >= 14 {
+                    assert!(
+                        content.contains("***"),
+                        "focused secret must remain masked after resize"
+                    );
+                    let cursor = terminal
+                        .get_cursor_position()
+                        .unwrap_or_else(|error| panic!("cursor: {error}"));
+                    assert!(cursor.x < width && cursor.y < height);
+                }
+            }
+        }
+    }
 
     #[test]
     fn editing_endpoint_invalidates_fetched_and_trusted_host_keys() {

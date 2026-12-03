@@ -2,6 +2,7 @@ name: Native CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -17,15 +18,21 @@ jobs:
     name: ${{ matrix.os }} / Rust stable
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Install Rust format and lint components
         shell: bash
-        run: rustup component add rustfmt clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
       - name: Check Python integration syntax
         shell: bash
         run: python3 -m compileall -q tests/integration tests/run_all.py
@@ -34,27 +41,86 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         shell: bash
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Test
         shell: bash
-        run: cargo test --all-targets -- --test-threads=1
+        run: cargo test --locked --all-targets -- --test-threads=1
       - name: Build
         shell: bash
-        run: cargo build
-
-  npm-launcher:
-    name: ${{ matrix.os }} / npm launcher
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Test launcher and offline package
+        run: cargo build --locked
+      - name: Test npm launcher and offline packages
         shell: bash
         run: npm test --prefix npm
+      - name: Linux fake and PTY acceptance
+        if: runner.os == 'Linux'
+        run: |
+          python3 tests/run_all.py --only fake --report target/ci-fake.json
+          python3 tests/run_all.py --only pty --report target/ci-pty.json
+      - name: Linux real SSH and sudo acceptance
+        if: runner.os == 'Linux'
+        run: |
+          python3 tests/run_all.py --only real --require-real-ssh --report target/ci-real.json
+          python3 tests/run_all.py --only sudo --require-real-ssh --report target/ci-sudo.json
+      - name: Linux concurrency and cleanup
+        if: runner.os == 'Linux'
+        env:
+          REMXO_BIN: ${{ github.workspace }}/target/debug/remxo
+        run: |
+          set -euo pipefail
+          for iteration in $(seq 1 20); do
+            python3 tests/integration/fault_and_stress.py FaultAndStressTests.test_eight_concurrent_json_clients_execute_once_with_unique_request_ids
+          done
+          python3 tests/integration/check_cleanup.py
+      - name: Upload Linux acceptance reports
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-acceptance-reports
+          path: target/ci-*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  msrv:
+    name: Linux / Rust 1.88 MSRV
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Test with MSRV
+        run: cargo +1.88.0 test --locked --all-targets -- --test-threads=1
+
+  audit:
+    name: Dependency audit
+    needs: rust-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
+
+  ci:
+    name: CI
+    if: always()
+    needs: [rust-checks, msrv, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every check to succeed
+        env:
+          CHECK_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          results = json.loads(os.environ['CHECK_RESULTS'])
+          failed = [name for name, check in results.items() if check['result'] != 'success']
+          if failed:
+              print('Required checks did not succeed: ' + ', '.join(failed))
+              sys.exit(1)
+          PY
