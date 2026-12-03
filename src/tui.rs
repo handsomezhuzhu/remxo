@@ -45,8 +45,16 @@ fn pages(language: crate::config::UiLanguage) -> &'static [&'static str; 7] {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Focus {
+    #[default]
+    Navigation,
+    Content,
+}
+
 struct App {
     page: usize,
+    focus: Focus,
     selected: usize,
     help: bool,
     search: crate::text_input::TextInput,
@@ -108,6 +116,7 @@ fn mouse_input(
     let position = Position::new(mouse.column, mouse.row);
     if let MouseEventKind::ScrollDown | MouseEventKind::ScrollUp = mouse.kind {
         if !app.help && hits.list.is_some_and(|area| area.contains(position)) {
+            app.focus = Focus::Content;
             let code = if mouse.kind == MouseEventKind::ScrollDown {
                 KeyCode::PageDown
             } else {
@@ -135,14 +144,21 @@ fn mouse_input(
     match action {
         HitAction::Page(page) => {
             app.searching = false;
+            app.focus = if area.width >= 100 {
+                Focus::Navigation
+            } else {
+                Focus::Content
+            };
             switch_page(app, page);
         }
         HitAction::Select(index) => {
             app.searching = false;
+            app.focus = Focus::Content;
             app.selected = index.min(count.saturating_sub(1));
         }
         HitAction::Filter { start, width } => {
             app.searching = true;
+            app.focus = Focus::Content;
             let cursor = app.search.cursor_at_column(
                 width as usize,
                 None,
@@ -151,12 +167,14 @@ fn mouse_input(
             app.search.set_cursor(cursor);
         }
         HitAction::ClearFilter => {
+            app.focus = Focus::Content;
             app.search.clear();
             app.selected = 0;
             app.searching = false;
         }
         HitAction::Key(code) => {
             app.searching = false;
+            app.focus = Focus::Content;
             return Some(code);
         }
         HitAction::CloseHelp => {}
@@ -168,6 +186,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             page: 0,
+            focus: Focus::Navigation,
             selected: 0,
             help: false,
             search: crate::text_input::TextInput::new(256),
@@ -193,9 +212,52 @@ enum SettingsAction {
 }
 
 fn switch_page(app: &mut App, page: usize) {
-    app.page = page.min(PAGES_EN.len() - 1);
+    let page = page.min(PAGES_EN.len() - 1);
+    if page == app.page {
+        return;
+    }
+    app.page = page;
     app.selected = 0;
     app.viewport_offsets[app.page].set(0);
+}
+
+/// Returns true when navigation consumed the key, before any page action runs.
+fn navigation_input(app: &mut App, code: KeyCode, sidebar: bool) -> bool {
+    if !sidebar {
+        app.focus = Focus::Content;
+    }
+    match code {
+        KeyCode::Tab | KeyCode::Right if code == KeyCode::Tab || !sidebar => {
+            switch_page(app, (app.page + 1) % PAGES_EN.len());
+        }
+        KeyCode::BackTab | KeyCode::Left if code == KeyCode::BackTab || !sidebar => {
+            switch_page(app, (app.page + PAGES_EN.len() - 1) % PAGES_EN.len());
+        }
+        KeyCode::Left => app.focus = Focus::Navigation,
+        KeyCode::Right => app.focus = Focus::Content,
+        KeyCode::Enter if app.focus == Focus::Navigation => app.focus = Focus::Content,
+        KeyCode::Up | KeyCode::Char('k') if app.focus == Focus::Navigation => {
+            switch_page(app, app.page.saturating_sub(1));
+        }
+        KeyCode::Down | KeyCode::Char('j') if app.focus == Focus::Navigation => {
+            switch_page(app, app.page + 1);
+        }
+        KeyCode::Home | KeyCode::PageUp if app.focus == Focus::Navigation => switch_page(app, 0),
+        KeyCode::End | KeyCode::PageDown if app.focus == Focus::Navigation => {
+            switch_page(app, PAGES_EN.len() - 1);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn content_selection(app: &App, area: Rect) -> Style {
+    let theme = Theme::new(app.no_color);
+    if app.focus == Focus::Content || area.width < 100 {
+        theme.selected()
+    } else {
+        theme.raised()
+    }
 }
 
 fn item_count(app: &App, config: Option<&Config>) -> usize {
@@ -343,7 +405,10 @@ async fn run_loop(
             continue;
         }
         let incoming = match incoming {
-            Event::Resize(_, _) => {
+            Event::Resize(width, _) => {
+                if width < 100 {
+                    app.focus = Focus::Content;
+                }
                 continue;
             }
             Event::Mouse(mouse) => {
@@ -414,6 +479,12 @@ async fn run_loop(
             }
             continue;
         }
+        let size = terminal
+            .size()
+            .map_err(|error| AppError::io("read navigation layout", error))?;
+        if navigation_input(&mut app, key.code, size.width >= 100) {
+            continue;
+        }
         match key.code {
             KeyCode::Char('q') => return Ok(()),
             KeyCode::Esc if app.page == 0 && !app.search.value().is_empty() => {
@@ -423,14 +494,6 @@ async fn run_loop(
             KeyCode::Esc => return Ok(()),
             KeyCode::Char('?') => app.help = true,
             KeyCode::Char('r') => last_refresh = std::time::Instant::now() - Duration::from_secs(3),
-            KeyCode::Tab | KeyCode::Right => {
-                let next = (app.page + 1) % PAGES_EN.len();
-                switch_page(&mut app, next);
-            }
-            KeyCode::BackTab | KeyCode::Left => {
-                let next = (app.page + PAGES_EN.len() - 1) % PAGES_EN.len();
-                switch_page(&mut app, next);
-            }
             code @ (KeyCode::Down
             | KeyCode::Up
             | KeyCode::Home
@@ -541,7 +604,12 @@ async fn run_loop(
                     Err(error) => app.message = crate::i18n::error_message(&error, app.language),
                 }
             }
-            KeyCode::Char('/') => app.searching = app.page == 0,
+            KeyCode::Char('/') => {
+                if app.page == 0 {
+                    app.focus = Focus::Content;
+                    app.searching = true;
+                }
+            }
             KeyCode::Char('l') => match client.call(RpcRequest::Lock).await {
                 Ok(_) => {
                     app.vault_locked = true;
@@ -856,20 +924,28 @@ fn draw(frame: &mut ratatui::Frame, app: &App, config: Option<&Config>) -> HitMa
             "Enter apply · Esc clear · click a host to select",
             "Enter 应用 · Esc 清除 · 点击主机选择",
         )
+    } else if wide && app.focus == Focus::Navigation {
+        app.language.text(
+            "Navigation: ↑↓ pages  →/Enter content  Tab/1-7 pages  ? help",
+            "导航焦点：↑↓ 切换页面  →/Enter 进入内容  Tab/1-7 页面  ? 帮助",
+        )
+    } else if !wide {
+        app.language
+            .text("←→ pages  ↑↓ select  ? help", "←→ 页面  ↑↓ 选择  ? 帮助")
     } else if app.page == 0 {
         app.language.text(
-            "↑↓ select  / search  Enter SSH  ? help  q quit",
-            "↑↓ 选择  / 搜索  Enter SSH  ? 帮助  q 退出",
+            "↑↓ select  ← navigation  / search  Enter SSH  ? help",
+            "↑↓ 选择  ← 导航  / 搜索  Enter SSH  ? 帮助",
         )
     } else if app.page == 6 {
         app.language.text(
-            "e language  +/- timeout  [/] output  ? help  q quit",
-            "e 语言  +/- 超时  [/] 输出  ? 帮助  q 退出",
+            "← navigation  e language  +/- timeout  [/] output  ? help",
+            "← 导航  e 语言  +/- 超时  [/] 输出  ? 帮助",
         )
     } else {
         app.language.text(
-            "↑↓ select  PgUp/PgDn scroll  ? help  q quit",
-            "↑↓ 选择  PgUp/PgDn 翻页  ? 帮助  q 退出",
+            "↑↓ select  ← navigation  PgUp/PgDn scroll  ? help",
+            "↑↓ 选择  ← 导航  PgUp/PgDn 翻页  ? 帮助",
         )
     };
     let quit_text = app.language.text("q Quit", "q 退出");
@@ -940,9 +1016,17 @@ fn draw_sidebar(
     if spacious {
         label(
             frame,
-            app.language.text("WORKSPACE", "工作空间"),
+            if app.focus == Focus::Navigation {
+                app.language.text("NAVIGATION · focused", "导航 · 当前焦点")
+            } else {
+                app.language.text("NAVIGATION", "导航")
+            },
             Rect::new(inner.x, area.y + 5, inner.width, 1),
-            theme.subtle(),
+            if app.focus == Focus::Navigation {
+                theme.accent()
+            } else {
+                theme.subtle()
+            },
         );
     }
     for (index, name) in pages(app.language).iter().enumerate() {
@@ -960,12 +1044,28 @@ fn draw_sidebar(
             ),
             rect,
             if app.page == index {
-                theme.selected()
+                if app.focus == Focus::Navigation {
+                    theme.selected()
+                } else {
+                    theme.raised()
+                }
             } else {
                 theme.muted()
             },
         );
         hits.add(rect, HitAction::Page(index));
+    }
+    if area.height >= 26 {
+        label(
+            frame,
+            if app.focus == Focus::Navigation {
+                app.language.text("↑↓ pages  → content", "↑↓ 页面  → 内容")
+            } else {
+                app.language.text("← focus navigation", "← 聚焦导航")
+            },
+            Rect::new(inner.x, area.bottom() - 6, inner.width, 1),
+            theme.muted(),
+        );
     }
     if area.height >= 20 {
         label(
@@ -1029,7 +1129,15 @@ fn draw_header(frame: &mut ratatui::Frame, app: &App, area: Rect, wide: bool, hi
         .sum::<u16>();
     let mut x = area.right().saturating_sub(controls_width);
     let title = if wide {
-        pages(app.language)[app.page].to_string()
+        if app.focus == Focus::Content {
+            format!(
+                "{} · {}",
+                pages(app.language)[app.page],
+                app.language.text("content", "内容焦点")
+            )
+        } else {
+            pages(app.language)[app.page].to_string()
+        }
     } else {
         format!("Remxo / {}", pages(app.language)[app.page])
     };
@@ -1448,7 +1556,7 @@ fn draw_hosts(
     frame.render_stateful_widget(
         List::new(items)
             .style(theme.panel())
-            .highlight_style(theme.selected())
+            .highlight_style(content_selection(app, frame.area()))
             .highlight_symbol("▎ "),
         list_area,
         &mut state,
@@ -1649,7 +1757,7 @@ fn draw_lines(
     frame.render_stateful_widget(
         List::new(items)
             .style(theme.panel())
-            .highlight_style(theme.selected())
+            .highlight_style(content_selection(app, frame.area()))
             .highlight_symbol("▎ "),
         list_area,
         &mut state,
@@ -1726,21 +1834,41 @@ fn draw_help(frame: &mut ratatui::Frame, app: &App, hits: &mut HitMap) {
         theme.accent(),
     );
     let compact = inner.height < 16 || inner.width < 60;
+    let navigation = if frame.area().width >= 100 {
+        app.language.text(
+            "Nav: Up/Down pages; Right/Enter content",
+            "导航：↑↓ 页面；→/Enter 内容",
+        )
+    } else {
+        app.language
+            .text("Left/Right / Tab / 1-7: pages", "←→ / Tab / 1-7：页面")
+    };
+    let selection = if frame.area().width >= 100 {
+        app.language.text(
+            "Content: Up/Down select; Left navigation",
+            "内容：↑↓ 选择；← 导航",
+        )
+    } else {
+        app.language.text(
+            "Up/Down / j k select; PgUp/PgDn scroll",
+            "↑↓ / jk 选择；PgUp/PgDn 翻页",
+        )
+    };
     let lines = if compact {
         if app.language == crate::config::UiLanguage::ZhCn {
             vec![
-                "Tab / 1-7  页面   ↑↓ / j k  选择",
-                "PgUp/PgDn 翻页 · 滚轮滚动",
-                "a 添加 e 编辑 t 测试 Enter SSH",
+                navigation,
+                selection,
+                "内容区 a添加 e编辑 t测试 Enter SSH",
                 "/ 搜索 · u 解锁 · l 锁定 · r 刷新",
                 "点击主机只选择；点击连接启动 SSH。",
                 "Esc 关闭帮助 · Ctrl+C 退出",
             ]
         } else {
             vec![
-                "Tab / 1-7 pages · Up/Down / j k select",
-                "PgUp/PgDn or mouse wheel: scroll",
-                "a add e edit t test Enter SSH",
+                navigation,
+                selection,
+                "Content: a add e edit t test Enter SSH",
                 "/ search · u unlock · l lock · r refresh",
                 "Click a row to select; Connect starts SSH.",
                 "Esc closes help · Ctrl+C quits",
@@ -1750,11 +1878,12 @@ fn draw_help(frame: &mut ratatui::Frame, app: &App, hits: &mut HitMap) {
         vec![
             "导航",
             "1-7 / Tab / Shift+Tab   切换页面",
-            "↑↓ / j k   选择   Home / End   首项 / 末项",
+            navigation,
+            selection,
             "PgUp / PgDn 或鼠标滚轮   滚动列表",
             "",
             "主机",
-            "a 添加 · e 编辑 · t 测试 · Enter SSH · / 搜索",
+            "内容区 a 添加 · e 编辑 · t 测试 · Enter SSH · / 搜索",
             "点击主机只选择；点击连接按钮才启动 SSH。",
             "搜索别名、编号、目标、用户、环境或标签。",
             "",
@@ -1767,11 +1896,12 @@ fn draw_help(frame: &mut ratatui::Frame, app: &App, hits: &mut HitMap) {
         vec![
             "NAVIGATE",
             "1-7 / Tab / Shift+Tab   Switch pages",
-            "Up/Down / j k   Select   Home / End   First / last",
+            navigation,
+            selection,
             "PgUp / PgDn or mouse wheel   Scroll lists",
             "",
             "HOSTS",
-            "a Add · e Edit · t Test · Enter SSH · / Search",
+            "Content: a Add · e Edit · t Test · Enter SSH · / Search",
             "A row click selects. Click Connect to start SSH.",
             "Search alias, number, destination, user, environment or tag.",
             "",
@@ -1808,6 +1938,115 @@ fn draw_help(frame: &mut ratatui::Frame, app: &App, hits: &mut HitMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_navigation_routes_arrows_and_enter_by_focus() {
+        let mut app = App::default();
+        assert!(navigation_input(&mut app, KeyCode::Down, true));
+        assert_eq!(app.page, 1);
+        assert_eq!(app.focus, Focus::Navigation);
+        assert!(navigation_input(&mut app, KeyCode::Up, true));
+        assert_eq!(app.page, 0);
+        app.selected = 1;
+        assert!(navigation_input(&mut app, KeyCode::Left, true));
+        assert_eq!(app.page, 0);
+        assert!(navigation_input(&mut app, KeyCode::Up, true));
+        assert_eq!(
+            app.selected, 1,
+            "navigation boundary must not reset content selection"
+        );
+        assert!(navigation_input(&mut app, KeyCode::Enter, true));
+        assert_eq!(app.focus, Focus::Content);
+        assert_eq!(app.selected, 1);
+        assert!(
+            !navigation_input(&mut app, KeyCode::Enter, true),
+            "content Enter reaches its explicit action"
+        );
+        assert!(!navigation_input(&mut app, KeyCode::Down, true));
+        navigate(&mut app, KeyCode::Down, 8, 3);
+        assert_eq!(app.page, 0);
+        assert_eq!(app.selected, 2);
+        assert!(navigation_input(&mut app, KeyCode::Right, true));
+        assert_eq!(app.page, 0, "right in content must not switch pages");
+        assert!(navigation_input(&mut app, KeyCode::Left, true));
+        assert_eq!(app.focus, Focus::Navigation);
+        assert_eq!(app.selected, 2);
+        switch_page(&mut app, 6);
+        assert!(
+            navigation_input(&mut app, KeyCode::Enter, true),
+            "navigation Enter on Settings never saves"
+        );
+        assert_eq!(app.focus, Focus::Content);
+        assert_eq!(app.page, 6);
+    }
+
+    #[test]
+    fn compact_navigation_and_page_shortcuts_preserve_consistent_focus() {
+        let mut app = App::default();
+        assert!(navigation_input(&mut app, KeyCode::Right, false));
+        assert_eq!((app.page, app.focus), (1, Focus::Content));
+        assert!(navigation_input(&mut app, KeyCode::Left, false));
+        assert_eq!(app.page, 0);
+        assert!(!navigation_input(&mut app, KeyCode::Down, false));
+        for focus in [Focus::Content, Focus::Navigation] {
+            app.focus = focus;
+            assert!(navigation_input(&mut app, KeyCode::Tab, true));
+            assert_eq!(app.focus, focus);
+            assert!(navigation_input(&mut app, KeyCode::BackTab, true));
+            assert_eq!(app.focus, focus);
+        }
+    }
+
+    #[test]
+    fn mouse_and_keyboard_share_visible_focus_without_activating_rows() {
+        let config = fixture();
+        let mut app = App::default();
+        let area = Rect::new(0, 0, 140, 36);
+        let hits = hit_map(&app, &config, area.width, area.height);
+        let host_row = target(&hits, HitAction::Select(1));
+        assert_eq!(
+            mouse_input(
+                &mut app,
+                &hits,
+                mouse(MouseEventKind::Down(MouseButton::Left), host_row),
+                area,
+                2
+            ),
+            None
+        );
+        assert_eq!((app.focus, app.selected), (Focus::Content, 1));
+        let content = screen(&render(&app, &config, area.width, area.height));
+        assert!(content.contains("Hosts · content"));
+        let hosts_tab = target(&hits, HitAction::Page(0));
+        assert_eq!(
+            mouse_input(
+                &mut app,
+                &hits,
+                mouse(MouseEventKind::Down(MouseButton::Left), hosts_tab),
+                area,
+                2
+            ),
+            None
+        );
+        assert_eq!((app.focus, app.selected), (Focus::Navigation, 1));
+        assert!(screen(&render(&app, &config, area.width, area.height)).contains("Navigation:"));
+        let connect = target(&hits, HitAction::Key(KeyCode::Enter));
+        assert_eq!(
+            mouse_input(
+                &mut app,
+                &hits,
+                mouse(MouseEventKind::Down(MouseButton::Left), connect),
+                area,
+                2
+            ),
+            Some(KeyCode::Enter)
+        );
+        assert_eq!(app.focus, Focus::Content);
+        assert!(
+            !navigation_input(&mut app, KeyCode::Enter, true),
+            "explicit Connect must not be swallowed as focus movement"
+        );
+    }
     use ratatui::backend::TestBackend;
 
     fn export_preview(name: &str, buffer: &ratatui::buffer::Buffer) {

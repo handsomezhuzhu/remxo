@@ -4,7 +4,17 @@
 
 ## 当前验证状态
 
-### 2026-12-03：鼠标交互与深色主题（本轮）
+### 2026-12-03：竖向导航键盘焦点（本轮）
+
+宽屏侧栏现在默认获得键盘焦点：上下键选择页面，→/Enter 进入内容，← 返回侧栏；内容区上下键选择列表项。窄屏横向导航保留左右切页。Tab/Shift+Tab、数字页面快捷键保留当前焦点；鼠标侧栏与内容操作同步焦点。焦点移动及当前页的重复选择不重置内容选择，侧栏 Enter 在 Hosts/Settings 都先被消费，不连接 SSH 或保存设置。
+
+本机 Windows fmt、Clippy（all-targets/all-features，warnings 为错误）、全目标 Rust 143 项（136 库、1 binary、1 CLI、5 property）、debug 构建、npm 13 项和 Python 语法检查通过。`target/windows-navigation-tests.log` 保存本轮 Rust 输出。新增 3 个单元测试和真实 PTY 键盘/鼠标混用回归，验证纵向分页、列表选择、当前页边界、焦点可见、显式 Connect、导航 Enter 无副作用及 80 列横向回退。
+
+本机 Ubuntu WSL 的 `python3 tests/run_all.py --no-real-ssh` 通过 checks、fake、全部 6 个 PTY phase 和 cleanup；stable 与 Rust 1.88.0 各 151 项 Rust 测试通过。SGR 脚本现在有 3 个用例。此次仅变更本地导航交互，real/sudo 明确为 skipped / NOT_RUN，未用其它轮次的真实 SSH 结果代替。报告和日志位于忽略的 `target/linux-sidebar-validation/`。
+
+Windows release 构建及本地 launcher/core tarball 安装验收通过，安装核心 SHA-256 与当前 release 文件一致；回退包保存于忽略的 `target/local-install-sidebar/rollback/`。首次全局安装因旧临时核心被进程占用返回 EBUSY；独立检查确认旧核心仍在、冲突临时目录已随 npm 回滚清理后才重新安装。随后退出成功并验证新核心，旧映射文件的清理仍可能报告 EPERM，未终止用户会话。
+
+### 2026-12-03：鼠标交互与深色主题（3d288f6）
 
 本轮在本机 Windows 原生环境通过 fmt、Clippy（all-targets/all-features，warnings 为错误）、140 个全目标 Rust 测试（133 库、1 binary、1 Windows CLI/Broker 生命周期、5 property）、debug/release 构建、npm 13 项与 Python 语法检查。新增覆盖包括鼠标点击当前绘制的导航/列表/表单区域、键盘和滚轮滚动后行映射、40/64/80/99 列的全部七页导航、过期尺寸/筛选命中区拒绝、弹窗背景隔离、Unicode 宽字符/横向窗口/密码掩码光标以及无颜色前景/底色恢复。
 

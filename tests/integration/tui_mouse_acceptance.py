@@ -273,6 +273,16 @@ class MouseSession:
         x, y = point
         self.send((f"\x1b[<65;{x + 1};{y + 1}M" * count).encode("ascii"))
 
+    def resize(self, columns: int, rows: int) -> None:
+        while self.pump(0):
+            pass
+        previous = self.screen
+        self.screen = Screen(columns, rows)
+        self.screen.modes = previous.modes.copy()
+        self.screen.x = min(previous.x, columns - 1)
+        self.screen.y = min(previous.y, rows - 1)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
     def finish(self) -> None:
         self.wait(lambda: self.status is not None, "mouse fixture exit")
         while self.pump(0):
@@ -341,6 +351,73 @@ class TuiMouseAcceptance(unittest.TestCase):
         session = MouseSession(self.binary, self.config, arguments, self.environment, self.root)
         self.sessions.append(session)
         return session
+
+    def test_vertical_sidebar_keyboard_and_pointer_focus(self) -> None:
+        session = self.session(["tui"])
+        session.wait(lambda: session.visible("mouse-02") and session.visible("Navigation:"), "keyboard host list")
+        session.send(b"\x1b[B")
+        session.wait(lambda: session.visible("No active tunnels."), "sidebar Down changes page")
+        self.assertFalse(self.calls.exists(), "sidebar navigation unexpectedly ran SSH")
+        session.send(b"\x1b[A")
+        session.wait(lambda: session.visible("mouse-02"), "sidebar Up returns to hosts")
+
+        def connect_selected(number: int, count: int) -> None:
+            start = len(session.raw)
+            session.click_text("Connect")
+            session.wait(lambda: b"REMXO_MOUSE_SSH_READY" in session.raw[start:], "focus-selected SSH")
+            calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+            self.assertTrue(len(calls) == count and f"test-mouse-{number:02}" in calls[-1],
+                            "keyboard or pointer focus selected the wrong fixture host")
+            session.send(b"return\n")
+            session.wait(lambda: session.screen.modes.get(1006) and session.visible("Connect"),
+                         "focus-selected SSH return")
+
+        session.send(b"\x1b[C\x1b[B")
+        connect_selected(2, 1)
+        # Enter in the sidebar enters the content. It must not connect the
+        # selected host; Down selects host three for an explicit button action.
+        session.send(b"\x1b[D\r\x1b[B")
+        connect_selected(3, 2)
+        session.send(b"\x1b[D\x1b[B\x1b[B")
+        session.wait(lambda: session.visible("No tasks yet."), "Left restores sidebar page navigation")
+        session.send(b"\x1b[C\x1b[D\x1b[A")
+        session.wait(lambda: session.visible("No active tunnels."), "Right enters content and Left returns")
+
+        # Move from content to a sidebar with the pointer, then back to the
+        # list. Subsequent arrow keys must follow the area actually clicked.
+        session.send(b"\x1b[C")
+        session.wait(lambda: session.visible("Sessions · content"), "content focus before sidebar click")
+        session.click_text("Hosts", max_x=24)
+        session.wait(lambda: session.visible("mouse-02"), "pointer sidebar from content")
+        session.send(b"\x1b[B")
+        session.wait(lambda: session.visible("No active tunnels."), "sidebar click restores navigation focus")
+        session.click_text("Hosts", max_x=24)
+        session.wait(lambda: session.visible("mouse-02"), "pointer returns to host list")
+        session.click_text("mouse-02", max_x=70)
+        session.send(b"\x1b[B")
+        connect_selected(3, 3)
+
+        session.send(b"\x1b[D7")
+        session.wait(lambda: session.visible("Language:") and session.visible("Timeout:"), "settings sidebar")
+        session.send(b"\r")
+        session.wait(lambda: session.visible("Settings · content"), "Enter enters settings content")
+        self.assertTrue(self.config.read_bytes() == self.initial_config,
+                        "sidebar Enter unexpectedly changed settings")
+        session.send(b"1")
+        session.wait(lambda: session.visible("mouse-02"), "sidebar Enter does not edit settings")
+        self.assertTrue(self.config.read_bytes() == self.initial_config,
+                        "sidebar Enter unexpectedly changed settings")
+
+        session.resize(80, 30)
+        session.wait(lambda: session.visible("1 Hosts"), "horizontal navigation after resize")
+        session.send(b"\x1b[C")
+        session.wait(lambda: session.visible("No active tunnels."), "narrow Right changes page")
+        session.send(b"\x1b[D")
+        session.wait(lambda: session.visible("mouse-02"), "narrow Left returns to hosts")
+        session.send(b"q")
+        session.finish()
+        self.assertTrue(self.config.read_bytes() == self.initial_config,
+                        "keyboard focus regression changed the saved configuration")
 
     def test_main_mouse_navigation_unicode_search_scroll_and_capture_lifecycle(self) -> None:
         session = self.session(["tui"])
