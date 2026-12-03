@@ -17,7 +17,7 @@ Detailed project and architecture documentation is in [`docs/README.md`](docs/RE
 | Onboard a new server host key | `remxo host key fetch prod-01` → `remxo host key trust prod-01 --fingerprint SHA256:...` |
 | Read the full documentation | [`docs/README.md`](docs/README.md) |
 
-Remxo is a local remote-server inventory, orchestration, and execution tool. It reuses the system OpenSSH client and provides an encrypted Vault, a same-user Broker, policies and one-time approvals, AI-oriented JSON, metadata audit, a basic bilingual TUI, and limited file-transfer, tunnel, and background-task support.
+Remxo is a local remote-server inventory, orchestration, and execution tool. It reuses the system OpenSSH client and provides an encrypted Vault, a same-user Broker, policies and one-time approvals, AI-oriented JSON, metadata audit, a bilingual terminal workspace with mouse and keyboard controls, and limited file-transfer, tunnel, and background-task support.
 
 > This is a development build without an independent security audit. Its security level is **L1**, not L2 same-user isolation. It does not claim absolute production safety and does not replace the authorization boundary of the remote account.
 
@@ -47,7 +47,7 @@ npm install -g remxo
 Release candidates are published to the `rc` dist-tag instead: `npm install -g remxo@rc`.
 This requires Node.js 18 or newer. The npm package contains only a small launcher; exact-version optional packages carry precompiled native Rust executables for Windows x64 and Linux x64 (glibc). The launcher selects the package for `process.platform` and `process.arch`, validates its version and vendored binary, then uses `execve` on supported Unix systems or a direct argv/`stdio: inherit` child process on Windows. It does not use a local shell, Node TUI, postinstall download, user-side Cargo build, runtime automatic update, or fallback to an arbitrary `remxo` on PATH. A missing or mismatched platform package fails explicitly. Alpine/musl and other unlisted platforms need a separate native build and verification; the glibc package is not guaranteed to run there. macOS adaptation and package targets are paused until a real Apple device is available for verification, so the current npm optional packages intentionally cover only Windows/Linux.
 
-Release artifacts are built and staged by `.github/workflows/npm-release.yml` on a version tag or manual dispatch. A tag such as `v0.1.0` stages all three packages with the `latest` dist-tag; a prerelease tag such as `v0.1.0-rc3` stages them with `rc` instead. A maintainer must approve each staged version with 2FA before it becomes public. The corresponding package version and native `remxo --version` must match exactly. Linux builds, launcher checks and the exact Linux tarball installation smoke test run on `instabox-medium`; only the irreplaceable Windows jobs consume hosted GitHub runners. See the packaging scripts for local artifact staging:
+Release artifacts are built and staged by `.github/workflows/npm-release.yml` on a version tag or manual dispatch. A tag such as `v0.1.0` stages all three packages with the `latest` dist-tag; a prerelease tag such as `v0.1.0-rc3` stages them with `rc` instead. A maintainer must approve each staged version with 2FA before it becomes public. The corresponding package version and native `remxo --version` must match exactly. Linux builds, launcher checks and the exact Linux tarball installation smoke test run on GitHub-hosted `ubuntu-latest`; Windows builds use `windows-latest`. Instabox is not used by GitHub CI. See the packaging scripts for local artifact staging:
 
 ```console
 cargo build --release
@@ -67,6 +67,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets -- --test-threads=1
 cargo build
 npm test --prefix npm
+```
 
 On Linux, run the self-contained fake, PTY, and optional Docker/real-sshd suites without supplying any real server or credential:
 
@@ -74,7 +75,7 @@ On Linux, run the self-contained fake, PTY, and optional Docker/real-sshd suites
 python3 tests/run_all.py
 ```
 
-See [TESTING.md](TESTING.md) for test layers, cleanup rules, environment requirements, and current verification limits. On 2026-11-08 this working tree passed Windows native Clippy, all-target Rust tests, and build, plus the complete Linux `python3 tests/run_all.py` suite on an isolated Instabox machine (fake, six PTY cases including numeric Chinese init/localized unlock, masked input, cursor-based host editing and saved-Host `doctor`, real SSH/SFTP/tunnel/task checks, Vault-password/encrypted-key exec and SCP, sudo, and cleanup). These do not establish every Windows authentication scenario, every Vault task/tunnel/interactive path, crash cleanup, credential-rotation failures, or universal server compatibility. Windows ACL and an independent Broker-reuse lifecycle case were also exercised.
+See [TESTING.md](TESTING.md) for test layers, cleanup rules, environment requirements, and verification limits. The 2026-12-03 mouse/theme revision passed local Windows native checks/build and 140 Rust tests, plus local Ubuntu WSL stable checks/build, 148 Rust tests, fake/PTY including real SGR mouse input, and separately run generated SSH/Vault authentication/sudo suites. npm tests passed on both platforms. The full Linux entry encountered a Docker image-build timeout; that failed run and the successful separate suites are recorded explicitly. These results do not establish every Windows authentication scenario, every Vault task/tunnel/interactive path, crash cleanup, credential-rotation failure, or universal server compatibility.
 
 `REMXO_SSH` and `REMXO_SCP` may point to isolated test fakes. Never point them at an untrusted program for a real host.
 
@@ -109,9 +110,9 @@ Without `--lang`, a TTY offers a numbered English/Simplified Chinese menu (`1` f
 
 Global options before the target include `--json`, `--no-color`, `--timeout`, `--max-output`, `--cwd`, `--config`, `--verbose`, `--sudo`, and `--overwrite`. Arguments after the target belong to the remote command: `remxo prod-01 ls -l --help` does not treat the remote `--help` as local help.
 
-In `openssh-config`/`external-agent` modes, no command on a TTY opens interactive SSH; no command without a TTY is a usage error. Bare `remxo` enters the TUI only on a real interactive TTY. Subcommand names and global-option positions are reserved, so host aliases must not conflict with them. The TUI host-list **Enter** path supplies Broker authentication context for Vault-managed interactive SSH.
+In `openssh-config`/`external-agent` modes, no command on a TTY opens interactive SSH; no command without a TTY is a usage error. Bare `remxo` enters the TUI only on a real interactive TTY. Subcommand names and global-option positions are reserved, so host aliases must not conflict with them. With the TUI host list focused, **Enter** supplies Broker authentication context for Vault-managed interactive SSH.
 
-A human should perform first-use host-key verification in advance. Remxo never adds `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`, or `ForwardAgent=yes`. Use `remxo host key fetch <alias>` to inspect fingerprints and `remxo host key trust <alias> --fingerprint SHA256:...` after out-of-band verification.
+A human should perform first-use host-key verification in advance. Remxo never adds `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`, or `ForwardAgent=yes`. Use `remxo host key fetch <alias>` to inspect fingerprints and `remxo host key trust <alias> --fingerprint SHA256:...` after out-of-band verification. Interactive confirmation is bound to the displayed key set: if a subsequent fetch returns different keys, Remxo rejects the write and requires fresh verification rather than trusting the new response. The wizard invalidates stale key confirmations when its connection endpoint changes. Already-registered keys are detected per public-key blob and only missing confirmed keys are appended, including when OpenSSH hashes hostnames.
 
 `remxo doctor [alias]` first validates local configuration and explicitly, on request, probes one saved Host with a bounded POSIX `true` handshake through the same authentication preparation. It reports the result without weakening host-key checks or issuing a write command; it is not an automatic background health monitor.
 
@@ -156,6 +157,20 @@ For ordinary execution, the Broker re-resolves the registered Host to choose the
 
 Secret plaintext is necessarily present in relevant process memory and, at the authentication boundary, in same-user RPC data, ASKPASS stdout, and the temporary private-key file. These paths do not put secret values in argv, helper environment variables, host previews, or metadata audit. L1 does not protect them from a malicious process running as the same OS user.
 
+## Terminal workspace
+
+Run `remxo` in an interactive terminal to open the bilingual workspace. The Hosts page shows destinations and authentication modes, with a selected-host detail panel on wide terminals. `/` filters case-insensitively across alias, number, hostname/OpenSSH alias, username, environment, and tags. Enter applies the filter; Esc clears it before leaving the workspace.
+
+At 100 columns or wider, the vertical navigation sidebar initially has keyboard focus. There, ↑/↓ or `j`/`k` select pages; Home/PageUp jumps to the first page and End/PageDown to the last. → or Enter moves focus into the current page, and ← returns focus to the sidebar. In the content area, ↑/↓ or `j`/`k`, Home/End, and PageUp/PageDown navigate list items. Enter while the sidebar is focused only enters the content area: it never opens SSH or changes a setting.
+
+Narrower terminals use horizontal navigation: ←/→ switch pages, while ↑/↓ navigate content. Resizing into this layout gives focus to content. `1`–`7` and Tab/Shift+Tab switch pages in either layout and preserve the current focus. Tasks, tunnels, approvals, and audit entries keep the selection visible. `?` opens keyboard help and `r` refreshes local Broker state. `a`, `e`, and `t` on Hosts add, edit, and explicitly test; Enter in focused Hosts content opens SSH. `u`/`l` unlock/lock Vault; `q` or Ctrl+C exits. Approvals and backup operations use the CLI. A failed Broker status refresh displays unavailable rather than a stale unlocked state; the UI is not a remote health monitor.
+
+The dark workspace uses layered charcoal surfaces, warm accents, a navigation rail on wide terminals, and compact navigation on smaller screens. It includes localized empty states and contextual actions, with `--no-color`/`NO_COLOR` preserving terminal colors throughout. Host setup shares the same theme, with section guidance, aligned fields, a review panel, and masked secret input.
+
+Mouse reporting is enabled inside the TUI: click navigation, a host row, the search field, or a visible action button; use the wheel to move through lists and host fields. Clicking the sidebar focuses navigation; clicking a content control or using the wheel over content focuses that area. A single host-row click selects without connecting; use Connect or Enter in focused content to open SSH. In the form, click a text field to focus and place its cursor, or an explicit option/action control to activate it. Help and confirmation dialogs capture clicks instead of passing them to controls underneath. Mouse reporting is released for interactive SSH, hidden terminal prompts and exit, and restored on return. Terminals without mouse reporting retain all keyboard controls.
+
+Host-key confirmation requires all fingerprint text to fit the dialog before Trust or Enter is enabled. Enlarge a small terminal to inspect the full set, or cancel and use the explicit CLI verification flow.
+
 ## Interactive host wizard
 
 When connection information is missing, the CLI opens a full-screen host-add wizard instead of reporting only one missing-field error. `remxo init` must have been run first.
@@ -181,7 +196,7 @@ Paste          Insert at the cursor (bracketed paste)
 Backspace      Delete before the cursor
 Delete         Delete at the cursor
 Ctrl+U/W/L     Delete to start / previous word / clear the field
-Enter          Run the focused action: Fetch host key, Trust host key, Test, Save, Save & test, Save & exit, or Exit. Long operations show spinner, elapsed time, and retry attempts. Press q, Esc, or Ctrl+C to leave the main TUI. Top page tabs flash when switched.
+Enter          Run the focused action: Fetch host key, Trust host key, Test, Save, Save & test, Save & exit, or Exit. Long operations show spinner, elapsed time, and retry attempts. In the main TUI, ? shows help and q/Ctrl+C exits; Esc first clears an active host filter or closes help, otherwise exits.
 Tab / BackTab  Move field focus
 Esc            Ask whether to save: S saves and exits, Enter exits without saving, Esc cancels
 ```
@@ -196,7 +211,7 @@ The UI layout draws on Charmbracelet/gum's stepped inputs, lazygit's keyboard pa
 
 ## Policy and approval
 
-A host supports `raw_mode = "allow" | "read-only" | "deny"` and `approval = "never" | "writes" | "always"`. `read-only` permits only built-in profiles; `deny` prohibits raw execution. Heuristics only choose approval convenience and are **not a command-security sandbox**. Once raw execution is allowed, the remote account's own permissions apply.
+A host supports `raw_mode = "allow" | "read-only" | "deny"` and `approval = "never" | "writes" | "always"`. `read-only` permits only built-in profiles; `deny` prohibits raw execution. Under `writes`, recognized reads include ordinary `ls`/`df`/`free`/`ps`/`cat`/`uname`, argument-free `pwd`/`uptime`/`whoami`, `systemctl status`, and narrowly checked `hostname`/`date` queries, read forms of `journalctl` and `git status/log/show/diff/branch`. Unknown commands, ambiguous options, writes, shell operators and sudo use the approval result or fail closed; supporting arguments after plain `whoami`/`uptime`/`pwd` are an intentional narrowing of convenience, not command execution blocking. This is **not a command-security sandbox**. Once raw execution is allowed, the remote account's own permissions apply.
 
 When approval is required, execution returns `approval_required` and an `approval_id`; an AI must stop. After human review:
 

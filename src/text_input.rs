@@ -256,16 +256,57 @@ impl TextInput {
             return (String::new(), 0);
         }
         let rendered = mask.map_or_else(|| self.value.clone(), |mask| self.masked_value(mask));
+        let (start, end) = self.window_bounds(&rendered, viewport_cells);
+        let start_offset = char_index_to_byte_offset(&rendered, start).unwrap_or(0);
+        let end_offset = char_index_to_byte_offset(&rendered, end).unwrap_or(start_offset);
+        let cursor_offset = char_index_to_byte_offset(&rendered, self.cursor)
+            .unwrap_or(start_offset)
+            .clamp(start_offset, end_offset);
+        (
+            rendered[start_offset..end_offset].to_string(),
+            display_width(&rendered[start_offset..cursor_offset]),
+        )
+    }
+
+    /// Map a clicked cell in the current horizontal window to a character index.
+    /// Wide-character cells select the character's leading boundary; zero-width
+    /// combining marks remain with the character before them. Masks are measured
+    /// instead of the secret, using the same window as terminal rendering.
+    pub fn cursor_at_column(
+        &self,
+        viewport_cells: usize,
+        mask: Option<char>,
+        column: usize,
+    ) -> usize {
+        if viewport_cells == 0 {
+            return self.cursor;
+        }
+        let rendered = mask.map_or_else(|| self.value.clone(), |mask| self.masked_value(mask));
+        let (start, end) = self.window_bounds(&rendered, viewport_cells);
+        let start_offset = char_index_to_byte_offset(&rendered, start).unwrap_or(0);
+        let end_offset = char_index_to_byte_offset(&rendered, end).unwrap_or(start_offset);
+        let mut cells = 0;
+        for (index, character) in rendered[start_offset..end_offset].chars().enumerate() {
+            let width = display_width(character.encode_utf8(&mut [0; 4]));
+            if column.min(viewport_cells) < cells + width {
+                return start + index;
+            }
+            cells += width;
+        }
+        end
+    }
+
+    fn window_bounds(&self, rendered: &str, viewport_cells: usize) -> (usize, usize) {
         let mut start = 0;
         while start < self.cursor {
-            let start_offset = char_index_to_byte_offset(&rendered, start).unwrap_or(0);
-            let cursor_offset = char_index_to_byte_offset(&rendered, self.cursor).unwrap_or(0);
+            let start_offset = char_index_to_byte_offset(rendered, start).unwrap_or(0);
+            let cursor_offset = char_index_to_byte_offset(rendered, self.cursor).unwrap_or(0);
             if display_width(&rendered[start_offset..cursor_offset]) < viewport_cells {
                 break;
             }
             start += 1;
         }
-        let start_offset = char_index_to_byte_offset(&rendered, start).unwrap_or(0);
+        let start_offset = char_index_to_byte_offset(rendered, start).unwrap_or(0);
         let mut end = start;
         let mut width = 0;
         for (index, character) in rendered[start_offset..].chars().enumerate() {
@@ -276,14 +317,7 @@ impl TextInput {
             width += character_width;
             end = start + index + 1;
         }
-        let end_offset = char_index_to_byte_offset(&rendered, end).unwrap_or(start_offset);
-        let cursor_offset = char_index_to_byte_offset(&rendered, self.cursor)
-            .unwrap_or(start_offset)
-            .clamp(start_offset, end_offset);
-        (
-            rendered[start_offset..end_offset].to_string(),
-            display_width(&rendered[start_offset..cursor_offset]),
-        )
+        (start, end)
     }
 
     /// Returns one mask character per input `char`, without exposing the value.
@@ -331,6 +365,32 @@ pub fn display_width(value: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_columns_respect_unicode_and_scrolled_masked_windows() {
+        let mut input = TextInput::with_value("A界🙂e\u{301}Z", 32).expect("Unicode input");
+        input.move_home();
+        assert_eq!(input.cursor_at_column(12, None, 0), 0);
+        assert_eq!(input.cursor_at_column(12, None, 1), 1);
+        assert_eq!(input.cursor_at_column(12, None, 2), 1);
+        assert_eq!(input.cursor_at_column(12, None, 3), 2);
+        assert_eq!(input.cursor_at_column(12, None, 4), 2);
+        assert_eq!(input.cursor_at_column(12, None, 6), 5);
+        assert_eq!(input.cursor_at_column(12, None, usize::MAX), 6);
+        input.move_end();
+        let (window, cursor) = input.window(3, Some('*'));
+        assert_eq!(window, "**");
+        assert_eq!(cursor, 2);
+        assert_eq!(input.cursor_at_column(3, Some('*'), 0), 4);
+        assert_eq!(input.cursor_at_column(3, Some('*'), 1), 5);
+        assert_eq!(input.cursor_at_column(3, Some('*'), 2), 6);
+        assert_eq!(input.cursor_at_column(0, Some('*'), 0), input.cursor());
+        input.set_cursor(input.cursor_at_column(3, Some('*'), 1));
+        input
+            .insert_char('中')
+            .expect("mouse edit stays on UTF-8 boundary");
+        assert_eq!(input.value(), "A界🙂e\u{301}中Z");
+    }
 
     #[test]
     fn inserts_in_the_middle() {
