@@ -149,6 +149,7 @@ def main():
                 "fake": ["fault_and_stress.py"],
                 "pty": [
                     "pty_acceptance.py",
+                    "tui_mouse_acceptance.py",
                     "host_key_confirmation.py changing",
                     "host_key_confirmation.py stable",
                     "host_key_confirmation.py partial",

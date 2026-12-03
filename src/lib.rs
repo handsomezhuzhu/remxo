@@ -24,6 +24,7 @@ pub mod text_input;
 pub mod transfer;
 pub mod transport;
 pub mod tui;
+pub(crate) mod tui_theme;
 pub mod tui_wizard;
 pub mod tunnel;
 pub mod vault;

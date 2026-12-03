@@ -4,6 +4,22 @@
 
 ## 当前验证状态
 
+### 2026-12-03：鼠标交互与深色主题（本轮）
+
+本轮在本机 Windows 原生环境通过 fmt、Clippy（all-targets/all-features，warnings 为错误）、140 个全目标 Rust 测试（133 库、1 binary、1 Windows CLI/Broker 生命周期、5 property）、debug/release 构建、npm 13 项与 Python 语法检查。新增覆盖包括鼠标点击当前绘制的导航/列表/表单区域、键盘和滚轮滚动后行映射、40/64/80/99 列的全部七页导航、过期尺寸/筛选命中区拒绝、弹窗背景隔离、Unicode 宽字符/横向窗口/密码掩码光标以及无颜色前景/底色恢复。
+
+当前源码在本机 Ubuntu 26.04 WSL 通过 fmt、Clippy、148 个 stable Rust 测试（137 库、1 binary、5 CLI、5 property）、构建、npm 13 项、fake 和全部 6 个 PTY phase（包含新增的两个真实 SGR 鼠标用例）。独立 `--only real --require-real-ssh` 的真实 SSH 与 Vault 认证两个 suite、`--only sudo --require-real-ssh` 和各自 cleanup 均通过。完整 driver 重跑时在 real 阶段的 Docker 镜像构建发生 360 秒超时，导致完整入口失败且后续 suite 未在该次运行中执行；不能把独立分层成功冒充完整入口全绿。实际记录见忽略的 `target/linux-mouse-validation/full.json`、`real.json`、`sudo.json` 与对应日志；没有使用 Instabox 或真实用户凭据/服务器。
+
+同一 Rust 源代码还通过 Rust 1.88.0 全目标 148 个测试，日志为 `target/linux-mouse-validation/msrv.log`；源码匹配与产物哈希记录在该目录的 `provenance.json`。
+
+`tests/integration/tui_mouse_acceptance.py` 使用标准库终端观察器和真实 SGR 输入，运行两个独立 PTY 用例：导航/搜索/主机选择/滚轮/帮助、显式 fake SSH，以及主机表单的鼠标定位/宽字符插入/取消或放弃编辑。独立断言选中 Host 的 argv、只执行一次、保存配置字节不变、密码提示和交互 SSH 前捕获关闭、返回时恢复、退出后释放并显示光标。测试只使用临时配置与本地 fake，不输入任何凭据。观察器必须像真实终端一样响应 `CSI 6 n` 光标查询；Ratatui 的恢复清屏会等待该回复，最初未响应导致的模拟终端超时不是生产连接失败。该用例已接入 `run_all.py --only pty`。
+
+使用 `REMXO_TUI_PREVIEW_DIR` 导出测试数据的 Ratatui 单元格（含颜色）与文本，已检查 140×36/80×28 主界面和 120×36/80×28 主机表单的中英布局；忽略目录 `target/mouse-preview/` 中的 PNG 是实际渲染缓冲的可视化，不是真实用户会话截图。彩色预览需要在测试进程内清除 `NO_COLOR`；显式无颜色场景仍独立检查。Windows 物理指针/完整 ConPTY 输入矩阵、所有终端的显示效果仍不据此标为通过。
+
+Windows x64 的本轮 release binary 以本地 launcher/core tarball 成对离线安装，隔离 prefix 和全局入口的 `--version`/`--help` 均通过，已独立比对安装核心与 release 文件的 SHA-256 一致。旧安装包保存在忽略的 `target/local-install-mouse/rollback/`，未公开 npm registry 版本。安装退出成功；运行中的旧核心导致 npm 清理其旧临时目录时返回 EPERM 警告，新入口和新二进制仍已生效；没有为清理目录而终止既有用户进程。
+
+以下为先前 `30ee941` 轮次的历史结果，不替代本轮验证：
+
 ### 2026-12-03：终端工作台与原生 CI
 
 本轮工作副本已在本机 Windows 实际通过 `cargo fmt --check`、Clippy（all-targets/all-features，warnings 为错误）、全目标 Rust 测试（121 个库测试、1 个 binary 测试、1 个 Windows Broker 生命周期集成测试、5 个 property 测试）、`cargo build`、npm 13 项测试和 Python 测试入口语法检查。两个 GitHub workflow 通过官方 actionlint 校验；新增汇总检查的 success/failure/cancelled/skipped 情况已本地验证。完整 Rust 输出保存在忽略的 `target/windows-native-tests.log`。

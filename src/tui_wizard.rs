@@ -7,10 +7,12 @@ use crate::error::{AppError, Result};
 use crate::text_input::{TextInput, display_width};
 use crate::transport::openssh::OpensshTransport;
 use crate::transport::{ExecutionRequest, Transport as _, check_agent_available};
+use crate::tui_theme::Theme;
 use chrono::Utc;
+use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -18,10 +20,13 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Rect};
+#[cfg(test)]
+use ratatui::style::Color;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use std::cell::{Cell, RefCell};
 use std::io::{Stdout, stdout};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -590,6 +595,29 @@ struct Wizard {
     retry_attempts: u32,
     client: BrokerClient,
     original: Option<Host>,
+    mouse_hits: RefCell<Vec<WizardHit>>,
+    drawn_area: Cell<Rect>,
+    form_area: Cell<Rect>,
+    form_offset: Cell<usize>,
+    trust_confirmation_visible: Cell<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WizardMouseAction {
+    Focus(usize),
+    Input { index: usize, width: usize },
+    Cycle(usize),
+    Activate(usize),
+    ExitSave,
+    ExitDiscard,
+    Cancel,
+    ConfirmTrust,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WizardHit {
+    area: Rect,
+    action: WizardMouseAction,
 }
 
 impl Wizard {
@@ -645,7 +673,88 @@ impl Wizard {
             pending_sudo: None,
             retry_attempts: config.settings.retry_attempts.clamp(1, 10),
             original,
+            mouse_hits: RefCell::new(Vec::new()),
+            drawn_area: Cell::new(Rect::default()),
+            form_area: Cell::new(Rect::default()),
+            form_offset: Cell::new(0),
+            trust_confirmation_visible: Cell::new(false),
         })
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Option<KeyEvent> {
+        if self.drawn_area.get() != area || self.host_key_job.is_some() || self.action_job.is_some()
+        {
+            self.mouse_hits.borrow_mut().clear();
+            return None;
+        }
+        let modal = self.exit_prompt || self.host_key_confirm_pending;
+        if !modal
+            && self
+                .form_area
+                .get()
+                .contains((mouse.column, mouse.row).into())
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    self.focused = (self.focused + 3).min(LAST_FOCUS);
+                    return None;
+                }
+                MouseEventKind::ScrollUp => {
+                    self.focused = self.focused.saturating_sub(3);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return None;
+        }
+        let hit = self
+            .mouse_hits
+            .borrow()
+            .iter()
+            .rev()
+            .find(|hit| hit.area.contains((mouse.column, mouse.row).into()))
+            .copied()?;
+        let code = match hit.action {
+            WizardMouseAction::Focus(index) if !modal => {
+                self.focused = index;
+                return None;
+            }
+            WizardMouseAction::Input { index, width } if !modal => {
+                self.focused = index;
+                if let Some(input) = self.draft.input_mut(index) {
+                    let cursor = input.cursor_at_column(
+                        width,
+                        (index == 13).then_some('*'),
+                        mouse.column.saturating_sub(hit.area.x) as usize,
+                    );
+                    input.set_cursor(cursor);
+                }
+                return None;
+            }
+            WizardMouseAction::Cycle(index) if !modal => {
+                self.focused = index;
+                self.draft.change(index, 1);
+                self.refresh_host_key_confirmation();
+                return None;
+            }
+            WizardMouseAction::Activate(index) if !modal => {
+                self.focused = index;
+                KeyCode::Enter
+            }
+            WizardMouseAction::ExitSave if self.exit_prompt => KeyCode::Char('s'),
+            WizardMouseAction::ExitDiscard if self.exit_prompt => KeyCode::Enter,
+            WizardMouseAction::Cancel if modal => KeyCode::Esc,
+            WizardMouseAction::ConfirmTrust
+                if self.host_key_confirm_pending && self.trust_confirmation_visible.get() =>
+            {
+                self.focused = ACTION_TRUST_HOST_KEY;
+                KeyCode::Enter
+            }
+            _ => return None,
+        };
+        Some(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     #[cfg(test)]
@@ -1493,7 +1602,31 @@ pub async fn attach(
         }
         let incoming =
             event::read().map_err(|error| AppError::io("read host wizard input", error))?;
+        let incoming = match incoming {
+            Event::Resize(_, _) => {
+                wizard.mouse_hits.borrow_mut().clear();
+                continue;
+            }
+            Event::Mouse(mouse) => {
+                let size = terminal
+                    .size()
+                    .map_err(|error| AppError::io("read wizard size", error))?;
+                let area = Rect::new(0, 0, size.width, size.height);
+                match wizard.handle_mouse(mouse, area) {
+                    Some(key) => Event::Key(key),
+                    None => continue,
+                }
+            }
+            event => event,
+        };
         if let Event::Paste(text) = incoming {
+            if wizard.exit_prompt
+                || wizard.host_key_confirm_pending
+                || wizard.host_key_job.is_some()
+                || wizard.action_job.is_some()
+            {
+                continue;
+            }
             wizard.draft.paste(wizard.focused, &text);
             wizard.refresh_host_key_confirmation();
             continue;
@@ -1547,6 +1680,15 @@ pub async fn attach(
                 }
                 _ => {}
             }
+            continue;
+        }
+        if wizard.host_key_confirm_pending && key.code == KeyCode::Enter {
+            if !wizard.trust_confirmation_visible.get() {
+                continue;
+            }
+            wizard.focused = ACTION_TRUST_HOST_KEY;
+        }
+        if wizard.host_key_confirm_pending && !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
             continue;
         }
         match key.code {
@@ -1711,8 +1853,20 @@ async fn run_inner(
     original: Option<Host>,
 ) -> Result<WizardResult> {
     enable_raw_mode().map_err(|error| AppError::io("enable wizard terminal", error))?;
-    if let Err(error) = execute!(stdout(), EnableBracketedPaste, EnterAlternateScreen) {
+    if let Err(error) = execute!(
+        stdout(),
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnterAlternateScreen
+    ) {
         let _ = disable_raw_mode();
+        let _ = execute!(
+            stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
         return Err(AppError::io("enter host wizard", error));
     }
     let backend = CrosstermBackend::new(stdout());
@@ -1721,7 +1875,13 @@ async fn run_inner(
         Err(error) => Err(AppError::io("create wizard terminal", error)),
     };
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+    let _ = execute!(
+        stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    );
     result
 }
 
@@ -2055,16 +2215,37 @@ fn field_hint(wizard: &Wizard) -> &'static str {
     }
 }
 
-fn color(no_color: bool, color: Color) -> Style {
-    if no_color || std::env::var_os("NO_COLOR").is_some() {
-        Style::default()
-    } else {
-        Style::default().fg(color)
+fn form_row(index: usize) -> usize {
+    index + 1 + usize::from(index >= 7) + usize::from(index >= 15)
+}
+
+fn wizard_inset(area: Rect, horizontal: u16, vertical: u16) -> Rect {
+    Rect::new(
+        area.x + horizontal.min(area.width),
+        area.y + vertical.min(area.height),
+        area.width.saturating_sub(horizontal.saturating_mul(2)),
+        area.height.saturating_sub(vertical.saturating_mul(2)),
+    )
+}
+
+fn add_wizard_hit(wizard: &Wizard, area: Rect, action: WizardMouseAction) {
+    if area.width > 0 && area.height > 0 {
+        wizard
+            .mouse_hits
+            .borrow_mut()
+            .push(WizardHit { area, action });
     }
 }
 
 fn draw(frame: &mut ratatui::Frame, wizard: &Wizard) {
-    if frame.area().width < 48 || frame.area().height < 14 {
+    let area = frame.area();
+    let theme = Theme::new(wizard.no_color);
+    wizard.mouse_hits.borrow_mut().clear();
+    wizard.drawn_area.set(area);
+    wizard.form_area.set(Rect::default());
+    wizard.trust_confirmation_visible.set(false);
+    frame.render_widget(Block::default().style(theme.background()), area);
+    if area.width < 48 || area.height < 14 {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(crate::redact::sanitize(&wizard.message)),
@@ -2073,289 +2254,775 @@ fn draw(frame: &mut ratatui::Frame, wizard: &Wizard) {
                     "请将终端放大至至少 48 × 14 以编辑主机。Esc：退出选项。",
                 )),
             ])
+            .style(theme.muted())
             .wrap(Wrap { trim: true }),
-            frame.area(),
+            area,
         );
+        if wizard.exit_prompt || wizard.host_key_confirm_pending {
+            draw_wizard_modal(frame, wizard);
+        }
         return;
     }
-    let section = match wizard.focused {
-        0..=6 => wizard.language.text("1/3 Connection", "1/3 连接"),
-        7..=14 => wizard
-            .language
-            .text("2/3 Policy & credentials", "2/3 策略与凭据"),
-        _ => wizard.language.text("3/3 Review & save", "3/3 复核与保存"),
-    };
-    let footer_height = if frame.area().height >= 26 { 7 } else { 5 };
-    let columns = Layout::vertical([
+    let content = wizard_inset(area, 2, 0);
+    let sections = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(5),
-        Constraint::Length(footer_height),
+        Constraint::Length(if area.height >= 26 { 5 } else { 4 }),
     ])
-    .split(frame.area());
-    let header = Paragraph::new(vec![
-        Line::from(Span::styled(
-            "Remxo",
-            color(wizard.no_color, Color::Cyan).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(if wizard.original.is_some() {
-            wizard.language.text(
-                "Edit host · connection → credentials → review",
-                "编辑主机 · 连接 → 凭据 → 复核",
-            )
+    .split(content);
+    let title = wizard.language.text(
+        if wizard.original.is_some() {
+            "Edit host"
         } else {
-            wizard.language.text(
-                "Add host · connection → policy → review",
-                "添加主机 · 连接 → 策略 → 复核",
-            )
-        }),
-    ])
-    .block(Block::default().borders(Borders::ALL).title(format!(
-        " {} · {section} ",
-        wizard.language.text("Interactive setup", "交互式配置")
-    )));
-    frame.render_widget(header, columns[0]);
-
-    let body = if columns[1].width >= 84 {
-        Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
-            .split(columns[1])
-    } else {
-        Layout::horizontal([Constraint::Percentage(100)]).split(columns[1])
-    };
-    let visible = body[0].height.saturating_sub(2) as usize;
-    let start = wizard
-        .focused
-        .saturating_sub(visible.saturating_sub(1))
-        .min(LAST_FOCUS.saturating_sub(visible.saturating_sub(1)));
-    let label_width = body[0].width.saturating_sub(11).min(27) as usize;
-    let value_offset = 4 + label_width as u16;
-    let value_width = body[0].width.saturating_sub(value_offset + 1).max(1) as usize;
-    let mut cursor_position = None;
-    let items = (start..=LAST_FOCUS.min(start + visible.saturating_sub(1)))
-        .map(|index| {
-            let selected = index == wizard.focused;
-            let indicator = if selected { " > " } else { "   " };
-            let value = if selected && let Some(input) = wizard.draft.input(index) {
-                let (window, cursor_column) =
-                    input.window(value_width, (index == 13).then_some('*'));
-                let x = (body[0].x + value_offset + cursor_column.min(value_width - 1) as u16)
-                    .min(body[0].x + body[0].width.saturating_sub(2));
-                let y = body[0].y + 1 + index.saturating_sub(start) as u16;
-                cursor_position = Some((x, y));
-                window
-            } else {
-                crate::redact::escape_controls(&wizard.draft.value(index, wizard.language))
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!(
-                        "{indicator}{}",
-                        pad_display(field_label(wizard, index), label_width)
-                    ),
-                    color(
-                        wizard.no_color,
-                        if selected { Color::Cyan } else { Color::Gray },
-                    )
-                    .add_modifier(if selected {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-                ),
-                Span::styled(
-                    value,
-                    color(
-                        wizard.no_color,
-                        if selected { Color::White } else { Color::Gray },
-                    ),
-                ),
-            ]))
-            .style(if selected {
-                color(wizard.no_color, Color::DarkGray)
-            } else {
-                Style::default()
-            })
-        })
-        .collect::<Vec<_>>();
-    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
-        " {} {}/{} · {} ",
-        wizard.language.text("Field", "字段"),
-        wizard.focused + 1,
-        LAST_FOCUS + 1,
-        wizard.language.text("Tab/↑↓ navigate", "Tab/↑↓ 切换"),
-    )));
-    frame.render_widget(list, body[0]);
-    if body.len() > 1 {
-        draw_preview(frame, wizard, body[1]);
-    }
-
-    let message_style = color(
-        wizard.no_color,
-        if wizard.failed {
-            Color::Red
-        } else if wizard.tested {
-            Color::Green
+            "Add host"
+        },
+        if wizard.original.is_some() {
+            "编辑主机"
         } else {
-            Color::Yellow
+            "添加主机"
         },
     );
-    let footer = Paragraph::new(vec![
-        Line::from(Span::styled(crate::redact::sanitize(&wizard.message), message_style)),
-        Line::from(Span::styled(field_hint(wizard), color(wizard.no_color, Color::Cyan))),
-        Line::from(Span::styled(
-            wizard.language.text(
-                "↑/↓ fields · ←/→ cursor/options · Home/End · Backspace/Delete · Ctrl+L clear · Enter action",
-                "↑/↓ 字段 · ←/→ 光标/选项 · Home/End · 退格/Delete · Ctrl+L 清空 · Enter 执行操作",
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("remxo", theme.accent()),
+            Span::styled(format!("  /  {title}"), theme.text()),
+            Span::styled(
+                format!("    {:02} / {}", wizard.focused + 1, LAST_FOCUS + 1),
+                theme.subtle(),
             ),
-            color(wizard.no_color, Color::Gray),
-        )),
-    ])
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(wizard.language.text("Help & status", "帮助与状态")),
-    )
-    .wrap(Wrap { trim: true });
-    frame.render_widget(footer, columns[2]);
-    if let Some(position) = cursor_position {
+        ])),
+        Rect::new(content.x, content.y, content.width, 1),
+    );
+    let current = if wizard.focused < 7 {
+        0
+    } else if wizard.focused < 15 {
+        1
+    } else {
+        2
+    };
+    let mut step_x = content.x;
+    for (index, (target, en, zh)) in [
+        (0, "01 Connection", "01 连接"),
+        (7, "02 Policy & credentials", "02 策略与凭据"),
+        (15, "03 Review & save", "03 复核与保存"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!(" {} ", wizard.language.text(en, zh));
+        let width = (display_width(&text) as u16).min(content.right().saturating_sub(step_x));
+        let region = Rect::new(step_x, content.y + 2, width, 1);
+        frame.render_widget(
+            Paragraph::new(text).style(if index == current {
+                theme.selected()
+            } else {
+                theme.muted()
+            }),
+            region,
+        );
+        add_wizard_hit(wizard, region, WizardMouseAction::Focus(target));
+        step_x = step_x.saturating_add(width + 2);
+    }
+    let body = sections[1];
+    let (form, preview) = if area.width >= 100 {
+        let width = (body.width * 63 / 100).max(48);
+        (
+            Rect::new(body.x, body.y, width, body.height),
+            Some(Rect::new(
+                body.x + width + 1,
+                body.y,
+                body.width.saturating_sub(width + 1),
+                body.height,
+            )),
+        )
+    } else {
+        (body, None)
+    };
+    frame.render_widget(Block::default().style(theme.panel()), form);
+    let fields = wizard_inset(form, 1, 1);
+    wizard.form_area.set(form);
+    let visible = fields.height as usize;
+    let focused_row = form_row(wizard.focused);
+    let mut offset = wizard
+        .form_offset
+        .get()
+        .min(24usize.saturating_sub(visible));
+    if focused_row < offset {
+        offset = focused_row;
+    }
+    if focused_row >= offset + visible {
+        offset = focused_row.saturating_sub(visible.saturating_sub(1));
+    }
+    wizard.form_offset.set(offset);
+    let label_width = fields.width.saturating_sub(16).min(27) as usize;
+    let value_x = fields.x + label_width as u16 + 4;
+    let value_width = fields.right().saturating_sub(value_x).max(1) as usize;
+    let mut cursor = None;
+    for row in offset..(offset + visible).min(24) {
+        let y = fields.y + (row - offset) as u16;
+        let region = Rect::new(fields.x, y, fields.width, 1);
+        let heading = match row {
+            0 => Some(wizard.language.text("CONNECTION", "连接")),
+            8 => Some(wizard.language.text("POLICY & CREDENTIALS", "策略与凭据")),
+            17 => Some(wizard.language.text("REVIEW & SAVE", "复核与保存")),
+            _ => None,
+        };
+        if let Some(heading) = heading {
+            frame.render_widget(Paragraph::new(heading).style(theme.subtle()), region);
+            continue;
+        }
+        let Some(index) = (0..=LAST_FOCUS).find(|index| form_row(*index) == row) else {
+            continue;
+        };
+        let selected = index == wizard.focused;
+        if index >= ACTION_FETCH_HOST_KEY {
+            let label = field_label(wizard, index)
+                .trim_matches(|character| character == '[' || character == ']')
+                .trim();
+            let width = (display_width(label) as u16 + 4).min(region.width);
+            let button = Rect::new(region.x + 2, region.y, width.saturating_sub(2), 1);
+            frame.render_widget(
+                Paragraph::new(format!(" {label} ")).style(if selected {
+                    theme.selected()
+                } else {
+                    theme.raised()
+                }),
+                button,
+            );
+            add_wizard_hit(wizard, button, WizardMouseAction::Activate(index));
+            continue;
+        }
+        let marker = if selected { "▎ " } else { "  " };
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{marker}{}",
+                pad_display(field_label(wizard, index), label_width)
+            ))
+            .style(if selected {
+                theme.accent()
+            } else {
+                theme.muted()
+            }),
+            region,
+        );
+        add_wizard_hit(wizard, region, WizardMouseAction::Focus(index));
+        let value_area = Rect::new(value_x, y, value_width as u16, 1);
+        let mut value = wizard.draft.value(index, wizard.language);
+        if let Some(input) = wizard.draft.input(index) {
+            let (window, column) = input.window(value_width, (index == 13).then_some('*'));
+            value = window;
+            if selected {
+                cursor = Some((value_x + column.min(value_width - 1) as u16, y));
+            }
+            add_wizard_hit(
+                wizard,
+                value_area,
+                WizardMouseAction::Input {
+                    index,
+                    width: value_width,
+                },
+            );
+        } else if matches!(index, 1 | 5 | 8 | 9 | 10 | 11 | 12) {
+            value = format!("‹ {} ›", value);
+            add_wizard_hit(wizard, value_area, WizardMouseAction::Cycle(index));
+        }
+        frame.render_widget(
+            Paragraph::new(crate::redact::escape_controls(&value)).style(if selected {
+                theme.selected()
+            } else {
+                theme.raised()
+            }),
+            value_area,
+        );
+    }
+    if let Some(preview) = preview {
+        draw_preview(frame, wizard, preview);
+    }
+    let footer = sections[2];
+    let status_style = if wizard.failed {
+        theme.error()
+    } else if wizard.tested {
+        theme.success()
+    } else {
+        theme.muted()
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(field_hint(wizard), theme.accent())),
+            Line::from(Span::styled(crate::redact::sanitize(&wizard.message), status_style)),
+            Line::from(Span::styled(wizard.language.text(
+                "Click to edit · scroll fields · Tab/↑↓ navigate · Enter action · Esc exit options",
+                "点击编辑 · 滚轮切换字段 · Tab/↑↓ 导航 · Enter 执行 · Esc 退出选项",
+            ), theme.subtle())),
+        ])
+        .wrap(Wrap { trim: true }),
+        Rect::new(
+            footer.x,
+            footer.y + 1,
+            footer.width,
+            footer.height.saturating_sub(1),
+        ),
+    );
+    if wizard.exit_prompt || wizard.host_key_confirm_pending {
+        draw_wizard_modal(frame, wizard);
+    } else if let Some(position) = cursor {
         frame.set_cursor_position(position);
     }
 }
 
-fn draw_preview(frame: &mut ratatui::Frame, wizard: &Wizard, area: ratatui::layout::Rect) {
-    let wizard_error = wizard.draft.host().err();
-    let invalid = wizard_error.is_some();
-    let error_text = wizard_error
-        .map(|error| crate::i18n::error_message(&error, wizard.language))
-        .unwrap_or_else(|| {
-            wizard
-                .language
-                .text("configuration ready for review", "配置已可复核")
-                .into()
-        });
-    let auth = match wizard.draft.mode {
-        ConnectionMode::Telnet => wizard.language.text("INSECURE transport", "不加密传输"),
-        _ if wizard.draft.auth == AuthMode::ExternalAgent
-            && !check_agent_available(&Host {
-                auth: wizard.draft.auth,
-                ..Host::default()
-            }) =>
-        {
-            wizard
-                .language
-                .text("external agent unavailable", "外部 Agent 不可用")
-        }
-        _ => wizard.language.text("secure SSH", "加密 SSH"),
-    };
-    let lines = vec![
+fn draw_preview(frame: &mut ratatui::Frame, wizard: &Wizard, area: Rect) {
+    let theme = Theme::new(wizard.no_color);
+    frame.render_widget(Block::default().style(theme.panel()), area);
+    let error = wizard.draft.host().err();
+    let ready = error.is_none();
+    let mut lines = vec![
         Line::from(Span::styled(
-            wizard.language.text("Review", "复核"),
-            color(wizard.no_color, Color::Cyan).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!(
-            "{}: {}",
-            wizard.language.text("Alias", "别名"),
-            crate::redact::escape_controls(wizard.draft.alias.value())
-        )),
-        Line::from(format!(
-            "{}: {}",
-            wizard.language.text("Connection", "连接方式"),
-            wizard.draft.mode.label(wizard.language)
-        )),
-        Line::from(format!(
-            "{}: {}",
-            wizard.language.text("Address", "地址"),
-            if wizard.draft.address.is_empty() {
-                wizard.language.text("(required)", "（必填）").into()
-            } else {
-                crate::redact::escape_controls(wizard.draft.address.value())
-            }
-        )),
-        Line::from(format!(
-            "{}: {} · {}: {}",
-            wizard.language.text("Port", "端口"),
-            wizard.draft.port.value(),
-            wizard.language.text("Number", "编号"),
-            wizard.draft.number.value()
-        )),
-        Line::from(format!(
-            "{}: {}",
-            wizard.language.text("Host key", "主机密钥"),
-            if wizard.host_key_trusted {
-                wizard.language.text("trusted", "已信任")
-            } else if wizard.host_keys.is_empty() {
-                wizard.language.text("not fetched", "未获取")
-            } else {
-                wizard
-                    .language
-                    .text("fetched; verify then trust", "已获取；请核对后信任")
-            }
-        )),
-        Line::from(format!(
-            "{}: {} · {}: {:?}",
-            wizard.language.text("Environment", "环境"),
-            crate::redact::escape_controls(wizard.draft.environment.value()),
-            wizard.language.text("Platform", "平台"),
-            wizard.draft.platform
-        )),
-        Line::from(Span::styled(auth, color(wizard.no_color, Color::Yellow))),
-        Line::from(Span::styled(
-            crate::redact::sanitize(&error_text),
-            color(
-                wizard.no_color,
-                if invalid { Color::Red } else { Color::Green },
-            ),
+            wizard.language.text("Connection preview", "连接预览"),
+            theme.accent(),
         )),
         Line::from(""),
         Line::from(Span::styled(
-            if wizard.draft.platform == Platform::Windows {
-                wizard.language.text(
-                    "Windows is registered, but non-interactive PowerShell execution is not implemented in this version.",
-                    "可以登记 Windows 主机，但此版本尚未实现非交互 PowerShell 执行。"
-                )
-            } else {
-                wizard.language.text(
-                    "Non-interactive execution currently supports POSIX shells.",
-                    "当前非交互执行支持 POSIX shell。",
-                )
-            },
-            color(wizard.no_color, Color::Gray),
+            crate::redact::escape_controls(wizard.draft.alias.value()),
+            theme.text().add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            if wizard.draft.configure_sudo {
-                wizard.language.text(
-                    "sudo: independent hidden Vault secret required",
-                    "sudo：需要独立的隐藏 Vault 秘密",
-                )
-            } else {
-                wizard.language.text(
-                    "sudo: not configured (safe default)",
-                    "sudo：未配置（安全默认值）",
-                )
-            },
-            color(wizard.no_color, Color::Yellow),
+            wizard.draft.mode.label(wizard.language),
+            theme.muted(),
         )),
         Line::from(Span::styled(
-            wizard.language.text(
-                "Never auto-accept host keys, weaken SSH checks, or expose secrets in previews.",
-                "不会自动接受主机密钥、削弱 SSH 检查，或在预览中暴露秘密。",
-            ),
-            color(wizard.no_color, Color::DarkGray),
+            crate::redact::escape_controls(wizard.draft.address.value()),
+            theme.text(),
         )),
+        Line::from(format!(
+            "{} {}  ·  #{}",
+            wizard.language.text("Port", "端口"),
+            wizard.draft.port.value(),
+            wizard.draft.number.value()
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            wizard.language.text("Authentication", "认证方式"),
+            theme.subtle(),
+        )),
+        Line::from(Span::styled(
+            wizard.draft.value(5, wizard.language),
+            theme.text(),
+        )),
+        Line::from(Span::styled(
+            if wizard.host_key_trusted {
+                wizard.language.text("Host key verified", "主机密钥已核对")
+            } else if wizard.host_keys.is_empty() {
+                wizard
+                    .language
+                    .text("Host key not fetched", "尚未获取主机密钥")
+            } else {
+                wizard
+                    .language
+                    .text("Verify fingerprints before trusting", "信任前请核对指纹")
+            },
+            if wizard.host_key_trusted {
+                theme.success()
+            } else {
+                theme.warning()
+            },
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            wizard.language.text("Policy", "策略"),
+            theme.subtle(),
+        )),
+        Line::from(format!(
+            "{} · {:?}",
+            crate::redact::escape_controls(wizard.draft.environment.value()),
+            wizard.draft.platform
+        )),
+        Line::from(format!(
+            "{}: {}",
+            wizard.language.text("Raw commands", "原始命令"),
+            wizard.draft.value(9, wizard.language)
+        )),
+        Line::from(format!(
+            "{}: {}",
+            wizard.language.text("Approval", "审批策略"),
+            wizard.draft.value(10, wizard.language)
+        )),
+        Line::from(""),
     ];
-    let preview = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(wizard.language.text("Configuration preview", "配置预览")),
-        )
-        .wrap(Wrap { trim: true });
-    frame.render_widget(preview, area);
+    let message = error
+        .map(|error| crate::i18n::error_message(&error, wizard.language))
+        .unwrap_or_else(|| wizard.language.text("Ready to save", "可以保存").into());
+    lines.push(Line::from(Span::styled(
+        crate::redact::sanitize(&message),
+        if ready {
+            theme.success()
+        } else {
+            theme.warning()
+        },
+    )));
+    if wizard.draft.platform == Platform::Windows {
+        lines.push(Line::from(Span::styled(
+            wizard.language.text(
+                "Non-interactive PowerShell is not implemented.",
+                "尚未实现非交互 PowerShell。",
+            ),
+            theme.warning(),
+        )));
+    }
+    if wizard.draft.mode == ConnectionMode::Telnet {
+        lines.push(Line::from(Span::styled(
+            wizard.language.text(
+                "INSECURE: Telnet is unencrypted.",
+                "不安全：Telnet 未加密。",
+            ),
+            theme.error(),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        wizard.language.text(
+            "Secrets stay hidden. Saving does not require a successful test.",
+            "秘密保持隐藏；保存前不要求测试成功。",
+        ),
+        theme.subtle(),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.text())
+            .wrap(Wrap { trim: true }),
+        wizard_inset(area, 2, 1),
+    );
+}
+
+fn draw_wizard_modal(frame: &mut ratatui::Frame, wizard: &Wizard) {
+    let theme = Theme::new(wizard.no_color);
+    wizard.mouse_hits.borrow_mut().clear();
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).clamp(1, 78).min(area.width);
+    let inner_width = width.saturating_sub(4).max(1) as usize;
+    let message = crate::redact::sanitize(&wizard.message);
+    let mut message_lines = Vec::new();
+    for line in message.lines() {
+        let mut current = String::new();
+        let mut cells = 0;
+        for character in line.chars() {
+            let width = display_width(&character.to_string());
+            if cells + width > inner_width && !current.is_empty() {
+                message_lines.push(Line::from(std::mem::take(&mut current)));
+                cells = 0;
+            }
+            current.push(character);
+            cells += width;
+        }
+        message_lines.push(Line::from(current));
+    }
+    let text_rows = message_lines.len();
+    let height = (text_rows as u16 + 6).max(9).min(area.height);
+    let modal = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, modal);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border())
+            .style(theme.panel())
+            .title(wizard.language.text(
+                if wizard.exit_prompt {
+                    " Leave host setup "
+                } else {
+                    " Verify host keys "
+                },
+                if wizard.exit_prompt {
+                    " 离开主机配置 "
+                } else {
+                    " 核对主机密钥 "
+                },
+            )),
+        modal,
+    );
+    let inner = wizard_inset(modal, 2, 1);
+    let message_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(3),
+    );
+    frame.render_widget(
+        Paragraph::new(message_lines).style(theme.text()),
+        message_area,
+    );
+    let trust_visible = text_rows <= message_area.height as usize;
+    wizard.trust_confirmation_visible.set(trust_visible);
+    let button_y = inner.bottom().saturating_sub(1);
+    let controls = if wizard.exit_prompt {
+        vec![
+            (
+                wizard.language.text(" Save & exit ", " 保存并退出 "),
+                WizardMouseAction::ExitSave,
+            ),
+            (
+                wizard.language.text(" Discard ", " 不保存退出 "),
+                WizardMouseAction::ExitDiscard,
+            ),
+            (
+                wizard.language.text(" Cancel ", " 取消 "),
+                WizardMouseAction::Cancel,
+            ),
+        ]
+    } else if trust_visible {
+        vec![
+            (
+                wizard
+                    .language
+                    .text(" Trust displayed keys ", " 信任显示的密钥 "),
+                WizardMouseAction::ConfirmTrust,
+            ),
+            (
+                wizard.language.text(" Cancel ", " 取消 "),
+                WizardMouseAction::Cancel,
+            ),
+        ]
+    } else {
+        frame.render_widget(
+            Paragraph::new(wizard.language.text(
+                "Enlarge the terminal to inspect all fingerprints.",
+                "请放大终端以核对全部指纹。",
+            ))
+            .style(theme.warning()),
+            Rect::new(inner.x, button_y.saturating_sub(1), inner.width, 1),
+        );
+        vec![(
+            wizard.language.text(" Cancel ", " 取消 "),
+            WizardMouseAction::Cancel,
+        )]
+    };
+    let mut x = inner.x;
+    for (label, action) in controls {
+        let width = (display_width(label) as u16).min(inner.right().saturating_sub(x));
+        let button = Rect::new(x, button_y, width, u16::from(inner.height > 0));
+        frame.render_widget(
+            Paragraph::new(label).style(if action == WizardMouseAction::Cancel {
+                theme.raised()
+            } else {
+                theme.selected()
+            }),
+            button,
+        );
+        add_wizard_hit(wizard, button, action);
+        x = x.saturating_add(width + 2);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    fn mouse_wizard() -> (tempfile::TempDir, Wizard) {
+        let directory = tempfile::tempdir().expect("test directory");
+        let paths = AppPaths::new(Some(directory.path().join("config.toml"))).expect("test paths");
+        Config::initialize(&paths.config).expect("test configuration");
+        let wizard =
+            Wizard::new(&paths, Some("test-only-host".into()), None, true).expect("test wizard");
+        (directory, wizard)
+    }
+
+    fn render_mouse_wizard(wizard: &Wizard, width: u16, height: u16) {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, wizard))
+            .expect("test render");
+    }
+
+    fn left_click(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn wizard_hit(wizard: &Wizard, action: WizardMouseAction) -> Rect {
+        wizard
+            .mouse_hits
+            .borrow()
+            .iter()
+            .find(|hit| hit.action == action)
+            .expect("visible mouse target")
+            .area
+    }
+
+    #[test]
+    fn mouse_fields_map_unicode_and_masked_horizontal_windows_to_real_cursors() {
+        let (_directory, mut wizard) = mouse_wizard();
+        wizard.draft.address = TextInput::with_value("主机-very-long-test-only-地址.invalid", 256)
+            .expect("public test input");
+        wizard.draft.ssh_password = Some(
+            TextInput::with_value("test-only-masked-密码-long-value", 4096)
+                .expect("masked test input"),
+        );
+        for language in [
+            crate::config::UiLanguage::En,
+            crate::config::UiLanguage::ZhCn,
+        ] {
+            wizard.language = language;
+            for index in [2, 13] {
+                wizard.focused = index;
+                wizard.draft.input_mut(index).unwrap().move_end();
+                render_mouse_wizard(&wizard, 48, 18);
+                let hit = wizard.mouse_hits.borrow().iter().find(|hit| {
+                    matches!(hit.action, WizardMouseAction::Input { index: target, .. } if target == index)
+                }).copied().expect("input target");
+                let WizardMouseAction::Input { width, .. } = hit.action else {
+                    unreachable!()
+                };
+                let expected = wizard.draft.input(index).unwrap().cursor_at_column(
+                    width,
+                    (index == 13).then_some('*'),
+                    2,
+                );
+                assert!(
+                    expected > 0,
+                    "test must exercise a horizontally scrolled window"
+                );
+                assert!(
+                    wizard
+                        .handle_mouse(
+                            left_click(hit.area.x + 2, hit.area.y),
+                            Rect::new(0, 0, 48, 18)
+                        )
+                        .is_none()
+                );
+                assert_eq!(wizard.focused, index);
+                assert_eq!(wizard.draft.input(index).unwrap().cursor(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_actions_reuse_keyboard_routes_and_modals_consume_underlying_clicks() {
+        let (_directory, mut wizard) = mouse_wizard();
+        let area = Rect::new(0, 0, 120, 36);
+        render_mouse_wizard(&wizard, area.width, area.height);
+        let save = wizard_hit(&wizard, WizardMouseAction::Activate(ACTION_SAVE));
+        let key = wizard
+            .handle_mouse(left_click(save.x, save.y), area)
+            .expect("save key route");
+        assert_eq!(key.code, KeyCode::Enter);
+        assert!(matches!(wizard.action(), Action::Save));
+        assert!(
+            wizard.result.is_none(),
+            "a pointer handler must not persist data"
+        );
+        for kind in [
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+        ] {
+            let mut mouse = left_click(save.x, save.y);
+            mouse.kind = kind;
+            assert!(
+                wizard.handle_mouse(mouse, area).is_none(),
+                "release/drag must not repeat actions"
+            );
+        }
+        wizard.handle_key(KeyCode::Esc);
+        render_mouse_wizard(&wizard, area.width, area.height);
+        assert!(
+            wizard
+                .handle_mouse(left_click(save.x, save.y), area)
+                .is_none()
+        );
+        let cancel = wizard_hit(&wizard, WizardMouseAction::Cancel);
+        let key = wizard
+            .handle_mouse(left_click(cancel.x, cancel.y), area)
+            .expect("cancel key route");
+        assert_eq!(key.code, KeyCode::Esc);
+        assert!(
+            wizard.exit_prompt,
+            "the shared key dispatcher owns the modal result"
+        );
+        wizard.exit_prompt = false;
+        wizard.host_key_confirm_pending = true;
+        wizard.message = "Verify the displayed test-only fingerprint before trusting.".into();
+        render_mouse_wizard(&wizard, area.width, area.height);
+        assert!(
+            wizard
+                .handle_mouse(left_click(save.x, save.y), area)
+                .is_none()
+        );
+        let confirm = wizard_hit(&wizard, WizardMouseAction::ConfirmTrust);
+        let key = wizard
+            .handle_mouse(left_click(confirm.x, confirm.y), area)
+            .expect("trust key route");
+        assert_eq!(key.code, KeyCode::Enter);
+        assert_eq!(wizard.focused, ACTION_TRUST_HOST_KEY);
+        assert!(matches!(wizard.action(), Action::TrustHostKey));
+    }
+
+    #[test]
+    fn mouse_scroll_and_choice_controls_follow_the_rendered_form_and_resize() {
+        let (_directory, mut wizard) = mouse_wizard();
+        let area = Rect::new(0, 0, 80, 18);
+        render_mouse_wizard(&wizard, area.width, area.height);
+        let choice = wizard_hit(&wizard, WizardMouseAction::Cycle(1));
+        let original = wizard.draft.mode;
+        let label = wizard_hit(&wizard, WizardMouseAction::Focus(1));
+        wizard.handle_mouse(left_click(label.x, label.y), area);
+        assert_eq!(wizard.draft.mode, original, "field labels only focus");
+        wizard.handle_mouse(left_click(choice.x, choice.y), area);
+        assert_eq!(wizard.draft.mode, original.next(1));
+        for _ in 0..4 {
+            let form = wizard.form_area.get();
+            wizard.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: form.x,
+                    row: form.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                area,
+            );
+            render_mouse_wizard(&wizard, area.width, area.height);
+        }
+        assert!(wizard.form_offset.get() > 0);
+        assert!(
+            wizard
+                .mouse_hits
+                .borrow()
+                .iter()
+                .any(|hit| hit.action == WizardMouseAction::Focus(wizard.focused))
+        );
+        let old_focus = wizard.focused;
+        assert!(
+            wizard
+                .handle_mouse(left_click(choice.x, choice.y), Rect::new(0, 0, 81, 18))
+                .is_none()
+        );
+        assert_eq!(wizard.focused, old_focus);
+        assert!(
+            wizard.mouse_hits.borrow().is_empty(),
+            "resize invalidates old coordinates"
+        );
+        render_mouse_wizard(&wizard, 1, 1);
+        assert!(wizard.mouse_hits.borrow().is_empty());
+    }
+
+    #[test]
+    fn clipped_host_key_modal_never_exposes_a_confirmation_hit() {
+        let (_directory, mut wizard) = mouse_wizard();
+        wizard.host_key_confirm_pending = true;
+        wizard.message = "test-only fingerprint requiring explicit inspection\n".repeat(15);
+        render_mouse_wizard(&wizard, 48, 14);
+        assert!(!wizard.trust_confirmation_visible.get());
+        assert!(
+            !wizard
+                .mouse_hits
+                .borrow()
+                .iter()
+                .any(|hit| hit.action == WizardMouseAction::ConfirmTrust)
+        );
+        assert!(
+            wizard
+                .mouse_hits
+                .borrow()
+                .iter()
+                .all(|hit| hit.action == WizardMouseAction::Cancel)
+        );
+    }
+
+    #[test]
+    fn busy_wizard_ignores_clicks_and_wheel_without_launching_another_action() {
+        let (_directory, mut wizard) = mouse_wizard();
+        let area = Rect::new(0, 0, 120, 36);
+        render_mouse_wizard(&wizard, area.width, area.height);
+        let save = wizard_hit(&wizard, WizardMouseAction::Activate(ACTION_SAVE));
+        wizard.host_key_job = Some(HostKeyJob {
+            kind: HostKeyJobKind::Fetch,
+            alias: "test-only-host".into(),
+            host: Host::default(),
+            confirmed: Vec::new(),
+            started: Instant::now(),
+            attempt: 1,
+            retries: 1,
+            retry_at: None,
+            receiver: None,
+        });
+        let original_focus = wizard.focused;
+        assert!(
+            wizard
+                .handle_mouse(left_click(save.x, save.y), area)
+                .is_none()
+        );
+        let mut wheel = left_click(save.x, save.y);
+        wheel.kind = MouseEventKind::ScrollDown;
+        assert!(wizard.handle_mouse(wheel, area).is_none());
+        assert_eq!(wizard.focused, original_focus);
+        assert!(wizard.action_job.is_none());
+    }
+
+    #[test]
+    fn export_fixture_wizard_previews_when_requested() {
+        let Some(output) = std::env::var_os("REMXO_TUI_PREVIEW_DIR") else {
+            return;
+        };
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).expect("preview output directory");
+        let (_directory, mut wizard) = mouse_wizard();
+        wizard.no_color = false;
+        wizard.draft.address =
+            TextInput::with_value("prod.example.invalid", 256).expect("test address");
+        wizard.draft.username = TextInput::with_value("deploy", 256).expect("test username");
+        wizard.draft.environment =
+            TextInput::with_value("production", 256).expect("test environment");
+        wizard.draft.auth = AuthMode::VaultPassword;
+        wizard.draft.ssh_password = Some(
+            TextInput::with_value("test-only-preview-masked-value", 4096).expect("masked input"),
+        );
+        for (language, name) in [
+            (crate::config::UiLanguage::En, "en"),
+            (crate::config::UiLanguage::ZhCn, "zh-CN"),
+        ] {
+            wizard.language = language;
+            wizard.message = language.text(
+                "Complete fields. Enter moves through Connection → Policy → Review; Esc opens exit options.",
+                "填写字段，Enter 依次进入连接、策略和复核；Esc 打开退出选项。",
+            ).into();
+            for (width, height) in [(120, 36), (80, 28)] {
+                wizard.focused = 5;
+                let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .expect("preview terminal");
+                terminal
+                    .draw(|frame| draw(frame, &wizard))
+                    .expect("preview render");
+                let color = |value: Color| match value {
+                    Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                    value => format!("{value:?}"),
+                };
+                let cells: Vec<_> = terminal.backend().buffer().content().iter().map(|cell| serde_json::json!({
+                    "symbol": cell.symbol(), "fg": color(cell.fg), "bg": color(cell.bg), "modifier": format!("{:?}", cell.modifier),
+                })).collect();
+                let data = serde_json::to_vec(
+                    &serde_json::json!({"width": width, "height": height, "cells": cells}),
+                )
+                .expect("preview JSON");
+                assert!(
+                    !String::from_utf8_lossy(&data)
+                        .contains(wizard.draft.ssh_password.as_ref().unwrap().value()),
+                    "secret rendered"
+                );
+                std::fs::write(
+                    output.join(format!("wizard-{name}-{width}x{height}.json")),
+                    data,
+                )
+                .expect("preview file");
+            }
+        }
+    }
 
     #[test]
     fn field_labels_fit_their_display_columns() {

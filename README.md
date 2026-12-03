@@ -17,7 +17,7 @@ Detailed project and architecture documentation is in [`docs/README.md`](docs/RE
 | Onboard a new server host key | `remxo host key fetch prod-01` → `remxo host key trust prod-01 --fingerprint SHA256:...` |
 | Read the full documentation | [`docs/README.md`](docs/README.md) |
 
-Remxo is a local remote-server inventory, orchestration, and execution tool. It reuses the system OpenSSH client and provides an encrypted Vault, a same-user Broker, policies and one-time approvals, AI-oriented JSON, metadata audit, a basic bilingual TUI, and limited file-transfer, tunnel, and background-task support.
+Remxo is a local remote-server inventory, orchestration, and execution tool. It reuses the system OpenSSH client and provides an encrypted Vault, a same-user Broker, policies and one-time approvals, AI-oriented JSON, metadata audit, a bilingual terminal workspace with mouse and keyboard controls, and limited file-transfer, tunnel, and background-task support.
 
 > This is a development build without an independent security audit. Its security level is **L1**, not L2 same-user isolation. It does not claim absolute production safety and does not replace the authorization boundary of the remote account.
 
@@ -75,7 +75,7 @@ On Linux, run the self-contained fake, PTY, and optional Docker/real-sshd suites
 python3 tests/run_all.py
 ```
 
-See [TESTING.md](TESTING.md) for test layers, cleanup rules, environment requirements, and current verification limits. The 2026-12-03 working copy passed local Windows native checks/build and 128 Rust tests, plus local Ubuntu WSL checks/build, 136 Rust tests on stable and MSRV 1.88, fake/PTY, generated real SSH/Vault authentication/sudo, and 20 consecutive eight-client concurrency runs. npm tests passed on both platforms. These results do not establish every Windows authentication scenario, every Vault task/tunnel/interactive path, crash cleanup, credential-rotation failure, or universal server compatibility.
+See [TESTING.md](TESTING.md) for test layers, cleanup rules, environment requirements, and verification limits. The 2026-12-03 mouse/theme revision passed local Windows native checks/build and 140 Rust tests, plus local Ubuntu WSL stable checks/build, 148 Rust tests, fake/PTY including real SGR mouse input, and separately run generated SSH/Vault authentication/sudo suites. npm tests passed on both platforms. The full Linux entry encountered a Docker image-build timeout; that failed run and the successful separate suites are recorded explicitly. These results do not establish every Windows authentication scenario, every Vault task/tunnel/interactive path, crash cleanup, credential-rotation failure, or universal server compatibility.
 
 `REMXO_SSH` and `REMXO_SCP` may point to isolated test fakes. Never point them at an untrusted program for a real host.
 
@@ -163,7 +163,11 @@ Run `remxo` in an interactive terminal to open the bilingual workspace. The Host
 
 Use `1`–`7` or Tab/Shift+Tab to switch pages, arrows or `j`/`k` to select, Home/End for the first/last item, and PageUp/PageDown to scroll. Tasks, tunnels, approvals, and audit entries keep the selection visible. `?` opens keyboard help and `r` refreshes local Broker state. `a`, `e`, `t`, and Enter on Hosts add, edit, explicitly test, and open SSH. `u`/`l` unlock/lock Vault; `q` or Ctrl+C exits. Approvals and backup operations use the CLI. A failed Broker status refresh displays unavailable rather than a stale unlocked state; the UI is not a remote health monitor.
 
-The layout adapts to terminal width, includes localized empty states and contextual shortcuts, and supports `--no-color`/`NO_COLOR` throughout. Host setup shows the current section, field counter, and help for the focused field; long labels respect Unicode display width, and previews keep secrets hidden.
+The dark workspace uses layered charcoal surfaces, warm accents, a navigation rail on wide terminals, and compact navigation on smaller screens. It includes localized empty states and contextual actions, with `--no-color`/`NO_COLOR` preserving terminal colors throughout. Host setup shares the same theme, with section guidance, aligned fields, a review panel, and masked secret input.
+
+Mouse reporting is enabled inside the TUI: click navigation, a host row, the search field, or a visible action button; use the wheel to move through lists and host fields. A single host-row click selects without connecting; use Connect or Enter to open SSH. In the form, click a text field to focus and place its cursor, or an explicit option/action control to activate it. Help and confirmation dialogs capture clicks instead of passing them to controls underneath. Mouse reporting is released for interactive SSH, hidden terminal prompts and exit, and restored on return. Terminals without mouse reporting retain all keyboard controls.
+
+Host-key confirmation requires all fingerprint text to fit the dialog before Trust or Enter is enabled. Enlarge a small terminal to inspect the full set, or cancel and use the explicit CLI verification flow.
 
 ## Interactive host wizard
 
